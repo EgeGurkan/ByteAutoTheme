@@ -13,8 +13,10 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import uuid
@@ -69,6 +71,8 @@ DEFAULTS = {
     "screen_manual_kelvin": 4500, "screen_night_dim": 12,
     "screen_transition": 90, "screen_follow_theme": True,
     "monitor_profiles": "{}",
+    "kbd_on": False, "kbd_power": 75, "kbd_schedule": "manual",
+    "kbd_on_time": "19:00", "kbd_off_time": "07:00",
 }
 
 # Explicit local matches work without networking, including dotted/dotless I.
@@ -236,6 +240,32 @@ TEXT = {
     "choose_theme": ("Windows Teması Seç", "Choose Windows Theme"),
     "choose_exe": ("Uygulama Seç", "Choose Application"),
     "no_file": ("Dosya seçilmedi", "No file selected"),
+    "kbd_heading": ("Klavye Arka Işığı", "Keyboard Backlight"),
+    "kbd_on_btn": ("☀  Işığı Aç", "☀  Turn On"),
+    "kbd_off_btn": ("☾  Işığı Kapat", "☾  Turn Off"),
+    "kbd_power": ("Işık gücü", "Backlight power"),
+    "kbd_schedule_label": ("Otomatik kontrol", "Automatic control"),
+    "kbd_sched_manual": ("Manuel (Yalnızca elle aç / kapat)", "Manual (Toggle manually only)"),
+    "kbd_sched_theme": ("Otomasyon ile (Koyu temada aç, açıkta kapat)", "With Automation (On in dark mode, off in light)"),
+    "kbd_sched_time": ("Belirli saat aralığında aç / kapat", "Turn on / off in time range"),
+    "kbd_on_time": ("Açılış saati", "Turn on at"),
+    "kbd_off_time": ("Kapanış saati", "Turn off at"),
+    "kbd_detecting": ("Klavye arka ışığı kontrol ediliyor…", "Checking keyboard backlight…"),
+    "kbd_none": ("Uyumlu klavye arka ışığı algılanmadı (Kayıtlı güç: %{power})",
+                 "No compatible keyboard backlight detected (Saved power: {power}%)"),
+    "kbd_status_on": ("{device} · Açık · Güç %{power}", "{device} · On · Power {power}%"),
+    "kbd_status_off": ("{device} · Kapalı · Kayıtlı güç %{power}", "{device} · Off · Saved power {power}%"),
+    "kbd_status_sleep": ("{device} · Klavye uykuda, tuşa basıldığında uygulanacak (%{power})",
+                         "{device} · Keyboard asleep, will apply on activity ({power}%)"),
+    "kbd_tip": ("Açıldığında son kaydedilen güç ayarıyla çalışır.",
+                "Turns on using the last saved power setting."),
+    "auto_kbd_note_manual": ("Son kaydedilen güç: %{power} · Kişiselleştirme sekmesinden elle kontrol edilebilir.",
+                             "Last saved power: {power}% · Can be toggled manually in Personalization."),
+    "auto_kbd_note_theme": ("Gece veya akşam koyu temaya geçerken %{power} güçle açılır, açık temada kapanır.",
+                            "Turns on at {power}% power when switching to dark mode, turns off in light mode."),
+    "auto_kbd_note_time": ("Özel saat aralığı etkin ({start} – {end}) · Açılış gücü: %{power}.",
+                           "Custom time range active ({start} – {end}) · Power: {power}%."),
+    "tray_kbd_toggle": ("Klavye Işığı Aç / Kapat", "Toggle Keyboard Backlight"),
 }
 
 
@@ -284,8 +314,11 @@ def load_settings():
                            ("screen_night_kelvin", 2700, 5500),
                            ("screen_manual_kelvin", 2700, 7500),
                            ("screen_night_dim", 0, 30),
-                           ("screen_transition", 15, 180)):
+                           ("screen_transition", 15, 180),
+                           ("kbd_power", 1, 100)):
         data[key] = max(low, min(high, data[key]))
+    if data["kbd_schedule"] not in ("manual", "theme", "time"):
+        data["kbd_schedule"] = "manual"
     if data["ui_theme"] not in ("auto", "light", "dark"):
         data["ui_theme"] = "auto"
     if data["language"] not in ("system", "tr", "en"):
@@ -476,6 +509,556 @@ class GPUWorker(QThread):
                 self.msleep(100)
 
 
+class KeyboardBacklight:
+    """Hardware keyboard backlight controller for Windows 10/11.
+
+    Supports:
+    - Logitech HID++ 2.0 wireless/BLE/wired keyboards (0x1982 BACKLIGHT2,
+      0x1983 BACKLIGHT3, 0x1981 BACKLIGHT; e.g. MX Keys, MX Keys Mini,
+      MX Keys S, MX Mechanical, Craft, Signature, Ergo).
+    - ASUS ATK WMI laptop keyboard backlights (AsAtkWmi_WMNB).
+    - HID LampArray keyboards (UsagePage 0x0059, LampArrayKind == 1).
+    """
+
+    LIGHTING_KEY = r"Software\Microsoft\Lighting"
+
+    def __init__(self):
+        self.device = None
+        if not WINDOWS:
+            return
+        from ctypes import wintypes
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                        ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+        class DevInterfaceData(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("InterfaceClassGuid", GUID),
+                        ("Flags", wintypes.DWORD), ("Reserved", ctypes.c_size_t)]
+
+        class HiddAttributes(ctypes.Structure):
+            _fields_ = [("Size", ctypes.c_ulong), ("VendorID", ctypes.c_ushort),
+                        ("ProductID", ctypes.c_ushort), ("VersionNumber", ctypes.c_ushort)]
+
+        class HidpCaps(ctypes.Structure):
+            _fields_ = [
+                ("Usage", ctypes.c_ushort), ("UsagePage", ctypes.c_ushort),
+                ("InputReportByteLength", ctypes.c_ushort),
+                ("OutputReportByteLength", ctypes.c_ushort),
+                ("FeatureReportByteLength", ctypes.c_ushort),
+                ("Reserved", ctypes.c_ushort * 17),
+                ("NumberLinkCollectionNodes", ctypes.c_ushort),
+                ("NumberInputButtonCaps", ctypes.c_ushort),
+                ("NumberInputValueCaps", ctypes.c_ushort),
+                ("NumberInputDataIndices", ctypes.c_ushort),
+                ("NumberOutputButtonCaps", ctypes.c_ushort),
+                ("NumberOutputValueCaps", ctypes.c_ushort),
+                ("NumberOutputDataIndices", ctypes.c_ushort),
+                ("NumberFeatureButtonCaps", ctypes.c_ushort),
+                ("NumberFeatureValueCaps", ctypes.c_ushort),
+                ("NumberFeatureDataIndices", ctypes.c_ushort),
+            ]
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", ctypes.c_void_p),
+            ]
+
+        self.wintypes = wintypes
+        self.guid_type = GUID
+        self.dev_iface_type = DevInterfaceData
+        self.hidd_attr_type = HiddAttributes
+        self.hidp_caps_type = HidpCaps
+        self.overlapped_type = Overlapped
+        self.hid = ctypes.WinDLL("hid", use_last_error=True)
+        self.setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        self.hid.HidD_GetHidGuid.argtypes = [ctypes.POINTER(GUID)]
+        self.hid.HidD_GetAttributes.argtypes = [ctypes.c_void_p, ctypes.POINTER(HiddAttributes)]
+        self.hid.HidD_GetAttributes.restype = ctypes.c_ubyte
+        self.hid.HidD_GetPreparsedData.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        self.hid.HidD_GetPreparsedData.restype = ctypes.c_ubyte
+        self.hid.HidD_FreePreparsedData.argtypes = [ctypes.c_void_p]
+        self.hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(HidpCaps)]
+        self.hid.HidP_GetCaps.restype = ctypes.c_long
+        self.hid.HidD_GetProductString.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        self.hid.HidD_GetProductString.restype = ctypes.c_ubyte
+        self.hid.HidD_GetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        self.hid.HidD_GetFeature.restype = ctypes.c_ubyte
+
+        self.setupapi.SetupDiGetClassDevsW.argtypes = [
+            ctypes.POINTER(GUID), ctypes.c_wchar_p, ctypes.c_void_p, wintypes.DWORD]
+        self.setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+        self.setupapi.SetupDiEnumDeviceInterfaces.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID),
+            wintypes.DWORD, ctypes.POINTER(DevInterfaceData)]
+        self.setupapi.SetupDiEnumDeviceInterfaces.restype = wintypes.BOOL
+        self.setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(DevInterfaceData), ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        self.setupapi.SetupDiGetDeviceInterfaceDetailW.restype = wintypes.BOOL
+        self.setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+
+        self.kernel.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        self.kernel.CreateFileW.restype = ctypes.c_void_p
+        self.kernel.CreateEventW.argtypes = [
+            ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, ctypes.c_wchar_p]
+        self.kernel.CreateEventW.restype = ctypes.c_void_p
+        self.kernel.ResetEvent.argtypes = [ctypes.c_void_p]
+        self.kernel.WriteFile.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        self.kernel.WriteFile.restype = wintypes.BOOL
+        self.kernel.ReadFile.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        self.kernel.ReadFile.restype = wintypes.BOOL
+        self.kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        self.kernel.WaitForSingleObject.restype = wintypes.DWORD
+        self.kernel.CancelIo.argtypes = [ctypes.c_void_p]
+        self.kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    @staticmethod
+    def _valid_handle(handle):
+        return bool(handle) and handle != ctypes.c_void_p(-1).value
+
+    def _enum_hid_interfaces(self):
+        if not WINDOWS:
+            return []
+        guid = self.guid_type()
+        self.hid.HidD_GetHidGuid(ctypes.byref(guid))
+        info_set = self.setupapi.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x12)
+        if not self._valid_handle(info_set):
+            return []
+        entries = []
+        detail_cb = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+        try:
+            index = 0
+            while True:
+                iface = self.dev_iface_type(cbSize=ctypes.sizeof(self.dev_iface_type))
+                if not self.setupapi.SetupDiEnumDeviceInterfaces(
+                        info_set, None, ctypes.byref(guid), index, ctypes.byref(iface)):
+                    break
+                index += 1
+                required = self.wintypes.DWORD(0)
+                self.setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    info_set, ctypes.byref(iface), None, 0, ctypes.byref(required), None)
+                if not required.value:
+                    continue
+                buf = ctypes.create_string_buffer(required.value)
+                ctypes.cast(buf, ctypes.POINTER(self.wintypes.DWORD))[0] = detail_cb
+                if not self.setupapi.SetupDiGetDeviceInterfaceDetailW(
+                        info_set, ctypes.byref(iface), buf, required.value, None, None):
+                    continue
+                path = ctypes.wstring_at(ctypes.addressof(buf) + 4)
+                handle = self.kernel.CreateFileW(path, 0, 3, None, 3, 0, None)
+                if not self._valid_handle(handle):
+                    continue
+                try:
+                    attr = self.hidd_attr_type(Size=ctypes.sizeof(self.hidd_attr_type))
+                    if not self.hid.HidD_GetAttributes(handle, ctypes.byref(attr)):
+                        continue
+                    ppd = ctypes.c_void_p()
+                    if not self.hid.HidD_GetPreparsedData(handle, ctypes.byref(ppd)):
+                        continue
+                    caps = self.hidp_caps_type()
+                    ok = self.hid.HidP_GetCaps(ppd, ctypes.byref(caps)) == 0x00110000
+                    self.hid.HidD_FreePreparsedData(ppd)
+                    if not ok:
+                        continue
+                    pbuf = ctypes.create_unicode_buffer(128)
+                    product = pbuf.value.strip() if self.hid.HidD_GetProductString(
+                        handle, pbuf, 256) else ""
+                    entries.append({
+                        "path": path, "vid": attr.VendorID, "pid": attr.ProductID,
+                        "usage_page": caps.UsagePage, "usage": caps.Usage,
+                        "in_len": caps.InputReportByteLength,
+                        "out_len": caps.OutputReportByteLength,
+                        "feat_len": caps.FeatureReportByteLength,
+                        "product": product,
+                    })
+                finally:
+                    self.kernel.CloseHandle(handle)
+        finally:
+            self.setupapi.SetupDiDestroyDeviceInfoList(info_set)
+        return entries
+
+    def _hidpp_tx(self, handle, event, dev_idx, feat_idx, func_id, params=b"",
+                  wait_ms=900, retries=2):
+        sw_id = 0x0A
+        for _attempt in range(retries):
+            packet = bytearray(20)
+            packet[0] = 0x11
+            packet[1] = dev_idx
+            packet[2] = feat_idx
+            packet[3] = ((func_id & 0x0F) << 4) | sw_id
+            packet[4:4 + len(params)] = params[:16]
+            self.kernel.ResetEvent(event)
+            ov_w = self.overlapped_type(hEvent=event)
+            written = self.wintypes.DWORD(0)
+            out_buf = (ctypes.c_ubyte * 20).from_buffer(packet)
+            ok = self.kernel.WriteFile(handle, out_buf, 20, ctypes.byref(written), ctypes.byref(ov_w))
+            if not ok:
+                if ctypes.get_last_error() != 997:
+                    return None
+                if self.kernel.WaitForSingleObject(event, wait_ms) != 0:
+                    self.kernel.CancelIo(handle)
+                    continue
+            deadline = time.monotonic() + (wait_ms / 1000.0)
+            while time.monotonic() < deadline:
+                self.kernel.ResetEvent(event)
+                ov_r = self.overlapped_type(hEvent=event)
+                in_buf = (ctypes.c_ubyte * 20)()
+                read_n = self.wintypes.DWORD(0)
+                r_ok = self.kernel.ReadFile(handle, in_buf, 20, ctypes.byref(read_n), ctypes.byref(ov_r))
+                if not r_ok:
+                    if ctypes.get_last_error() != 997:
+                        break
+                    remain = max(80, int((deadline - time.monotonic()) * 1000))
+                    if self.kernel.WaitForSingleObject(event, remain) != 0:
+                        self.kernel.CancelIo(handle)
+                        break
+                raw = bytes(in_buf)
+                if raw[0] not in (0x10, 0x11) or raw[1] != dev_idx:
+                    continue
+                if raw[2] in (0xFF, 0x8F):
+                    return b"ERR"
+                if raw[2] == feat_idx and (raw[3] & 0x0F) == sw_id:
+                    return raw
+        return None
+
+    def _open_overlapped(self, path):
+        handle = self.kernel.CreateFileW(path, 0xC0000000, 3, None, 3, 0x40000000, None)
+        if not self._valid_handle(handle):
+            return None, None
+        event = self.kernel.CreateEventW(None, True, False, None)
+        if not event:
+            self.kernel.CloseHandle(handle)
+            return None, None
+        return handle, event
+
+    def _probe_logitech(self, interfaces):
+        candidates = [x for x in interfaces
+                      if x["vid"] == 0x046D and x["usage_page"] in (0xFF43, 0xFF00)
+                      and x["out_len"] == 20]
+        # Prefer direct BLE/wired keyboard HID++ interfaces over multi-device receivers.
+        candidates.sort(key=lambda x: 0 if x["usage_page"] == 0xFF43 else 1)
+        for item in candidates:
+            handle, event = self._open_overlapped(item["path"])
+            if not handle:
+                continue
+            try:
+                slots = (0x00, 0x01, 0xFF) if item["usage_page"] == 0xFF43 else (1, 2, 3, 4, 5, 6, 0xFF)
+                wait_ms = 1100 if item["usage_page"] == 0xFF43 else 320
+                for dev_idx in slots:
+                    ver = self._hidpp_tx(handle, event, dev_idx, 0x00, 1, b"\x00\x00\xAA",
+                                         wait_ms=wait_ms, retries=2 if dev_idx in (0x00, 1, 0xFF) else 1)
+                    if not ver or ver == b"ERR":
+                        continue
+                    for feat_id in (0x1982, 0x1983, 0x1981):
+                        res = self._hidpp_tx(handle, event, dev_idx, 0x00, 0,
+                                             bytes([feat_id >> 8, feat_id & 0xFF]),
+                                             wait_ms=wait_ms, retries=1)
+                        if not res or res == b"ERR" or res[4] == 0:
+                            continue
+                        feat_idx = res[4]
+                        name = item["product"] or "Logitech Keyboard"
+                        nm_res = self._hidpp_tx(handle, event, dev_idx, 0x00, 0,
+                                                b"\x00\x05", wait_ms=wait_ms, retries=1)
+                        if nm_res and nm_res != b"ERR" and nm_res[4] != 0:
+                            n_idx = nm_res[4]
+                            ln_res = self._hidpp_tx(handle, event, dev_idx, n_idx, 0,
+                                                    wait_ms=wait_ms, retries=1)
+                            if ln_res and ln_res != b"ERR" and ln_res[4] > 0:
+                                total_len = min(48, ln_res[4])
+                                raw_name = bytearray()
+                                while len(raw_name) < total_len:
+                                    part = self._hidpp_tx(handle, event, dev_idx, n_idx, 1,
+                                                          bytes([len(raw_name)]),
+                                                          wait_ms=wait_ms, retries=1)
+                                    if not part or part == b"ERR":
+                                        break
+                                    raw_name.extend(part[4:])
+                                decoded = bytes(raw_name[:total_len]).decode("utf-8", "ignore").strip("\x00 ")
+                                if decoded:
+                                    name = decoded
+                        info = {
+                            "backend": f"logitech_{feat_id:04x}",
+                            "path": item["path"], "dev_idx": dev_idx,
+                            "feat_idx": feat_idx, "name": name,
+                            "ble": item["usage_page"] == 0xFF43,
+                            "max_level": 7, "options": 0x0D, "supported": 0x3D,
+                            "dho": 3, "dhi": 6, "dpow": 60,
+                        }
+                        state = self._read_logitech_open(handle, event, info)
+                        return info, state
+            finally:
+                self.kernel.CloseHandle(event)
+                self.kernel.CloseHandle(handle)
+        return None, None
+
+    def _read_logitech_open(self, handle, event, info):
+        wait_ms = 1200 if info["ble"] else 400
+        if info["backend"] == "logitech_1982":
+            rng = self._hidpp_tx(handle, event, info["dev_idx"], info["feat_idx"], 2,
+                                 wait_ms=wait_ms, retries=2)
+            if rng and rng != b"ERR" and rng[4] > 1:
+                info["max_level"] = max(1, rng[4] - 1)
+            cfg = self._hidpp_tx(handle, event, info["dev_idx"], info["feat_idx"], 0,
+                                 wait_ms=wait_ms, retries=2)
+            if not cfg or cfg == b"ERR":
+                return None
+            enabled, options, supported, _eff, level, dho, dhi, dpow = struct.unpack(
+                "<BBBHBHHH", cfg[4:16])
+            info["options"] = options
+            info["supported"] = supported
+            info["dho"] = dho or info["dho"] or 3
+            info["dhi"] = dhi or info["dhi"] or 6
+            info["dpow"] = dpow or info["dpow"] or 60
+            power = round(level * 100 / info["max_level"]) if (
+                info["max_level"] > 0 and level > 0) else None
+            return {"ok": True, "available": True, "name": info["name"],
+                    "enabled": bool(enabled), "power": power}
+        if info["backend"] == "logitech_1983":
+            cur = self._hidpp_tx(handle, event, info["dev_idx"], info["feat_idx"], 1,
+                                 wait_ms=wait_ms, retries=2)
+            if not cur or cur == b"ERR":
+                return None
+            dur = (cur[4] << 8) | cur[5]
+            return {"ok": True, "available": True, "name": info["name"],
+                    "enabled": dur > 0, "power": None}
+        cur = self._hidpp_tx(handle, event, info["dev_idx"], info["feat_idx"], 0,
+                             wait_ms=wait_ms, retries=2)
+        if not cur or cur == b"ERR":
+            return None
+        return {"ok": True, "available": True, "name": info["name"],
+                "enabled": cur[4] > 0, "power": None}
+
+    def _write_logitech(self, info, enabled, power):
+        handle, event = self._open_overlapped(info["path"])
+        if not handle:
+            return False
+        wait_ms = 1400 if info["ble"] else 450
+        try:
+            if info["backend"] == "logitech_1982":
+                cfg = self._hidpp_tx(handle, event, info["dev_idx"], info["feat_idx"], 0,
+                                     wait_ms=wait_ms, retries=2)
+                if cfg and cfg != b"ERR":
+                    _en, options, supported, _eff, _lvl, dho, dhi, dpow = struct.unpack(
+                        "<BBBHBHHH", cfg[4:16])
+                    info["options"] = options
+                    info["supported"] = supported
+                    if dho:
+                        info["dho"] = dho
+                    if dhi:
+                        info["dhi"] = dhi
+                    if dpow:
+                        info["dpow"] = dpow
+                dho = info["dho"] or 3
+                dhi = info["dhi"] or 6
+                dpow = info["dpow"] or 60
+                perm_ok = bool(info["supported"] & 0x20) and info["max_level"] >= 1
+                if enabled:
+                    if perm_ok:
+                        pct = max(1, min(100, int(power)))
+                        hw_level = max(1, min(info["max_level"],
+                                              round(1 + (pct - 1) * (info["max_level"] - 1) / 99)))
+                        opts = (info["options"] & 0x07) | (0x03 << 3)
+                    else:
+                        hw_level = 0
+                        mode = ((info["options"] >> 3) & 0x03) or (
+                            0x01 if (info["supported"] & 0x08) else 0x00)
+                        opts = (info["options"] & 0x07) | (mode << 3)
+                    payload = struct.pack("<BBBBHHH", 1, opts, 0xFF, hw_level, dho, dhi, dpow)
+                else:
+                    mode = ((info["options"] >> 3) & 0x03) or (
+                        0x01 if (info["supported"] & 0x08) else 0x00)
+                    opts = (info["options"] & 0x07) | (mode << 3)
+                    payload = struct.pack("<BBBBHHH", 0, opts, 0xFF, 0, dho, dhi, dpow)
+                res = self._hidpp_tx(handle, event, info["dev_idx"], info["feat_idx"], 1,
+                                     payload, wait_ms=wait_ms, retries=2)
+                return bool(res and res != b"ERR")
+            if info["backend"] == "logitech_1983":
+                seconds = round(15 + max(1, min(100, int(power))) * 2.85) if enabled else 0
+                payload = bytes([(seconds >> 8) & 0xFF, seconds & 0xFF, 0x09])
+                res = self._hidpp_tx(handle, event, info["dev_idx"], info["feat_idx"], 2,
+                                     payload, wait_ms=wait_ms, retries=2)
+                return bool(res and res != b"ERR")
+            val = 20 if enabled else 0
+            res = self._hidpp_tx(handle, event, info["dev_idx"], info["feat_idx"], 1,
+                                 bytes([val]), wait_ms=wait_ms, retries=2)
+            return bool(res and res != b"ERR")
+        finally:
+            self.kernel.CloseHandle(event)
+            self.kernel.CloseHandle(handle)
+
+    def _probe_asus_wmi(self):
+        cmd = (
+            "$ErrorActionPreference='Stop';"
+            "$c=Get-CimInstance -Namespace root\\wmi -ClassName AsAtkWmi_WMNB -ErrorAction Stop;"
+            "if($c){'OK'}"
+        )
+        try:
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                text=True, capture_output=True, timeout=4,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if res.returncode == 0 and "OK" in res.stdout:
+                info = {"backend": "asus_wmi", "name": "ASUS Keyboard Backlight", "max_level": 3}
+                return info, {"ok": True, "available": True, "name": info["name"],
+                              "enabled": None, "power": None}
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return None, None
+
+    @staticmethod
+    def _write_asus_wmi(enabled, power):
+        hw_level = 0 if not enabled else max(1, min(3, math.ceil(max(1, min(100, int(power))) * 3 / 100)))
+        arg = 0x80 | hw_level
+        cmd = (
+            "$ErrorActionPreference='Stop';"
+            f"Invoke-CimMethod -Namespace root\\wmi -ClassName AsAtkWmi_WMNB "
+            f"-MethodName DEVS -Arguments @{{dev_id=0x00050021;ctrl_param={arg}}} | Out-Null;'OK'"
+        )
+        try:
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                text=True, capture_output=True, timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return res.returncode == 0 and "OK" in res.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def _probe_lamparray_keyboard(self, interfaces):
+        for item in interfaces:
+            if item["usage_page"] != 0x0059 or item["usage"] != 0x0001:
+                continue
+            handle = self.kernel.CreateFileW(item["path"], 0, 3, None, 3, 0, None)
+            if not self._valid_handle(handle):
+                continue
+            try:
+                # LampArrayAttributesReport (Report ID 1): LampCount(2), BoundingBox(12), LampArrayKind(4)
+                feat_len = max(24, item["feat_len"] or 24)
+                for rep_id in (1, 2):
+                    buf = (ctypes.c_ubyte * feat_len)()
+                    buf[0] = rep_id
+                    if self.hid.HidD_GetFeature(handle, buf, feat_len):
+                        kind = int.from_bytes(bytes(buf[15:19]), "little")
+                        if kind == 1:  # LampArrayKindKeyboard
+                            name = item["product"] or "Dynamic Lighting Keyboard"
+                            bright = int(registry_get(self.LIGHTING_KEY, "Brightness", 75) or 0)
+                            amb = bool(registry_get(self.LIGHTING_KEY, "AmbientLightingEnabled", 1))
+                            info = {"backend": "lamparray", "name": name}
+                            return info, {"ok": True, "available": True, "name": name,
+                                          "enabled": amb and bright > 0,
+                                          "power": bright if bright > 0 else None}
+            finally:
+                self.kernel.CloseHandle(handle)
+        return None, None
+
+    def _write_lamparray(self, enabled, power):
+        try:
+            pct = max(1, min(100, int(power))) if enabled else 0
+            registry_set(self.LIGHTING_KEY, {"AmbientLightingEnabled": 1, "Brightness": pct})
+            notify_windows()
+            return True
+        except OSError:
+            return False
+
+    def probe(self):
+        if not WINDOWS:
+            return {"ok": False, "available": False, "name": "", "enabled": None, "power": None}
+        interfaces = self._enum_hid_interfaces()
+        info, state = self._probe_logitech(interfaces)
+        if not info:
+            info, state = self._probe_lamparray_keyboard(interfaces)
+        if not info:
+            info, state = self._probe_asus_wmi()
+        self.device = info
+        if info and state:
+            return state
+        return {"ok": False, "available": False, "name": "", "enabled": None, "power": None}
+
+    def apply(self, enabled, power):
+        if not WINDOWS:
+            return {"ok": False, "available": False, "name": "", "enabled": enabled, "power": power}
+        if self.device is None:
+            self.probe()
+        if self.device is None:
+            return {"ok": False, "available": False, "name": "", "enabled": enabled, "power": power}
+        backend = self.device["backend"]
+        ok = False
+        if backend.startswith("logitech_"):
+            ok = self._write_logitech(self.device, enabled, power)
+            if not ok:
+                # Re-enumerate once in case the wireless interface path changed.
+                self.probe()
+                if self.device and self.device["backend"].startswith("logitech_"):
+                    ok = self._write_logitech(self.device, enabled, power)
+        elif backend == "asus_wmi":
+            ok = self._write_asus_wmi(enabled, power)
+        elif backend == "lamparray":
+            ok = self._write_lamparray(enabled, power)
+        return {
+            "ok": ok, "available": self.device is not None,
+            "name": self.device["name"] if self.device else "",
+            "enabled": enabled, "power": power,
+        }
+
+
+class KeyboardWorker(QThread):
+    """Executes keyboard HID/WMI operations off the GUI thread, coalescing rapid updates."""
+
+    state_ready = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.controller = KeyboardBacklight()
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._probe_pending = False
+        self._apply_target = None  # (enabled, power)
+
+    def request_probe(self):
+        with self._lock:
+            self._probe_pending = True
+            self._event.set()
+
+    def request_apply(self, enabled, power):
+        with self._lock:
+            self._apply_target = (bool(enabled), int(power))
+            self._event.set()
+
+    def stop(self):
+        self.requestInterruption()
+        self._event.set()
+
+    def run(self):
+        while not self.isInterruptionRequested():
+            self._event.wait(0.5)
+            if self.isInterruptionRequested():
+                return
+            with self._lock:
+                do_probe = self._probe_pending
+                target = self._apply_target
+                self._probe_pending = False
+                self._apply_target = None
+                self._event.clear()
+            if target is not None:
+                result = self.controller.apply(target[0], target[1])
+                result["action"] = "apply"
+                self.state_ready.emit(result)
+            elif do_probe:
+                result = self.controller.probe()
+                result["action"] = "probe"
+                self.state_ready.emit(result)
+
+
 def app_icon():
     """Draw a complete, inset moon mark at every Windows icon size."""
     icon = QIcon()
@@ -549,6 +1132,12 @@ def stylesheet(dark):
         QSlider::sub-page:horizontal {{ background: {c['primary']}; border-radius: 3px; }}
         QSlider::handle:horizontal {{ background: {c['primary']}; width: 13px;
                                       margin: -5px 0; border-radius: 6px; }}
+        QScrollArea {{ background: transparent; border: none; }}
+        QScrollBar:vertical {{ background: transparent; width: 7px; margin: 2px 0; }}
+        QScrollBar::handle:vertical {{ background: {c['edge']}; min-height: 28px; border-radius: 3px; }}
+        QScrollBar::handle:vertical:hover {{ background: {c['primary']}; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
         QToolTip {{ background: {c['card']}; color: {c['text']}; border: 1px solid {c['edge']}; }}
     """
 
@@ -1077,6 +1666,13 @@ class ByteAutoTheme(QMainWindow):
         self.ui_is_dark = None
         self.gpu_value = None
         self.gpu_sampled = False
+        self.kbd_detecting = True
+        self.kbd_available = False
+        self.kbd_device_name = ""
+        self.kbd_last_ok = True
+        self.kbd_manual_hold = None
+        self.last_kbd_scheduled = None
+        self.kbd_retry_after = 0.0
         self.gamma = DisplayGamma()
         try:
             loaded_profiles = json.loads(self.data.get("monitor_profiles", "{}"))
@@ -1090,7 +1686,7 @@ class ByteAutoTheme(QMainWindow):
         self.setWindowIcon(app_icon())
         self.build_ui()
         # One compact, fixed window size for every tab. The user cannot resize it.
-        self.setFixedSize(535, 680)
+        self.setFixedSize(428, 520)
         self.set_ui_theme(force=True)
         self.build_tray()
         self.connect_controls()
@@ -1109,6 +1705,13 @@ class ByteAutoTheme(QMainWindow):
         self.gpu_worker.measurement.connect(self.receive_gpu)
         self.gpu_worker.start()
 
+        self.kbd_worker = KeyboardWorker()
+        self.kbd_worker.state_ready.connect(self.receive_kbd_state)
+        self.kbd_worker.start()
+        self.kbd_resume_timer = QTimer(self)
+        self.kbd_resume_timer.setSingleShot(True)
+        self.kbd_resume_timer.timeout.connect(self.handle_kbd_device_event)
+
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(10000)
@@ -1117,6 +1720,9 @@ class ByteAutoTheme(QMainWindow):
         self.update_appearance_label()
         self.update_tray()
         self.update_screen()
+        self.update_kbd_panels()
+        self.update_kbd_status()
+        self.kbd_worker.request_probe()
         if self.data["startup"]:
             self.update_startup()
 
@@ -1162,8 +1768,8 @@ class ByteAutoTheme(QMainWindow):
         frame = QFrame()
         frame.setObjectName("panel")
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(16, 15, 16, 15)
-        layout.setSpacing(11)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
         return frame, layout
 
     @staticmethod
@@ -1181,7 +1787,7 @@ class ByteAutoTheme(QMainWindow):
         line.setContentsMargins(0, 0, 0, 0)
         line.setSpacing(6)
         name = self.label(caption, True)
-        name.setMinimumWidth(104)
+        name.setMinimumWidth(88)
         line.addWidget(name)
         edit = QLineEdit(self.data[key])
         self.localized_control(edit, "no_file", "setPlaceholderText")
@@ -1271,8 +1877,8 @@ class ByteAutoTheme(QMainWindow):
             contents.setSpacing(0)
             frame, body = self.panel()
             page_builders[name](body)
-            if name == "screen":
-                # Extra monitor controls remain accessible within the fixed window.
+            if name in ("screen", "personalization"):
+                # Extra monitor and personalization controls remain accessible within the fixed window.
                 scroll = QScrollArea(page)
                 scroll.setWidgetResizable(True)
                 scroll.setFrameShape(QFrame.NoFrame)
@@ -1355,6 +1961,25 @@ class ByteAutoTheme(QMainWindow):
         self.solar_label.setObjectName("hint")
         sun_layout.addWidget(self.solar_label)
         body.addWidget(self.sun_panel)
+
+        body.addSpacing(8)
+        kbd_section = self.label("kbd_heading")
+        kbd_section.setStyleSheet("font-weight: 700")
+        body.addWidget(kbd_section)
+        self.auto_kbd_schedule = QComboBox()
+        for kind, text_key in (("manual", "kbd_sched_manual"),
+                               ("theme", "kbd_sched_theme"),
+                               ("time", "kbd_sched_time")):
+            self.auto_kbd_schedule.addItem(self.t(text_key), kind)
+        self.auto_kbd_schedule.setCurrentIndex(
+            max(0, self.auto_kbd_schedule.findData(self.data["kbd_schedule"])))
+        self.auto_kbd_schedule.currentIndexChanged.connect(self.auto_kbd_schedule_changed)
+        body.addWidget(self.auto_kbd_schedule)
+        self.auto_kbd_note = QLabel()
+        self.auto_kbd_note.setObjectName("hint")
+        self.auto_kbd_note.setWordWrap(True)
+        body.addWidget(self.auto_kbd_note)
+
         self.update_schedule_panel()
 
     def make_personalization(self, body):
@@ -1382,11 +2007,80 @@ class ByteAutoTheme(QMainWindow):
         body.addLayout(systems)
         body.addWidget(self.label("system_tip", True))
 
+        body.addSpacing(6)
+        kbd_heading = self.label("kbd_heading")
+        kbd_heading.setStyleSheet("font-weight: 700")
+        body.addWidget(kbd_heading)
+        self.kbd_status = QLabel()
+        self.kbd_status.setObjectName("hint")
+        self.kbd_status.setWordWrap(True)
+        body.addWidget(self.kbd_status)
+
+        self.kbd_on_btn = self.button("kbd_on_btn")
+        self.kbd_off_btn = self.button("kbd_off_btn")
+        self.kbd_on_btn.setCheckable(True)
+        self.kbd_off_btn.setCheckable(True)
+        self.kbd_btn_group = QButtonGroup(self)
+        self.kbd_btn_group.setExclusive(True)
+        self.kbd_btn_group.addButton(self.kbd_on_btn)
+        self.kbd_btn_group.addButton(self.kbd_off_btn)
+        self.kbd_on_btn.clicked.connect(lambda: self.apply_keyboard(True, manual=True))
+        self.kbd_off_btn.clicked.connect(lambda: self.apply_keyboard(False, manual=True))
+        body.addLayout(self.horizontal(self.kbd_on_btn, self.kbd_off_btn))
+
+        power_row = QHBoxLayout()
+        power_row.setSpacing(9)
+        power_caption = self.label("kbd_power", True)
+        power_caption.setMinimumWidth(104)
+        power_row.addWidget(power_caption)
+        self.kbd_power_slider = QSlider(Qt.Horizontal)
+        self.kbd_power_slider.setRange(1, 100)
+        self.kbd_power_slider.setSingleStep(5)
+        self.kbd_power_slider.setPageStep(10)
+        self.kbd_power_slider.setTracking(False)
+        self.kbd_power_slider.setValue(self.data["kbd_power"])
+        self.controls["kbd_power"] = self.kbd_power_slider
+        power_row.addWidget(self.kbd_power_slider, 1)
+        self.kbd_power_value = QLabel(f"{self.data['kbd_power']} %")
+        self.kbd_power_value.setMinimumWidth(52)
+        self.kbd_power_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        power_row.addWidget(self.kbd_power_value)
+        self.kbd_power_slider.sliderMoved.connect(
+            lambda val: self.kbd_power_value.setText(f"{val} %"))
+        self.kbd_power_slider.valueChanged.connect(
+            lambda val: self.kbd_power_value.setText(f"{val} %"))
+        body.addLayout(power_row)
+
+        body.addWidget(self.label("kbd_schedule_label", True))
+        self.kbd_schedule = QComboBox()
+        for kind, text_key in (("manual", "kbd_sched_manual"),
+                               ("theme", "kbd_sched_theme"),
+                               ("time", "kbd_sched_time")):
+            self.kbd_schedule.addItem(self.t(text_key), kind)
+        self.kbd_schedule.setCurrentIndex(
+            max(0, self.kbd_schedule.findData(self.data["kbd_schedule"])))
+        self.controls["kbd_schedule"] = self.kbd_schedule
+        body.addWidget(self.kbd_schedule)
+
+        self.kbd_time_panel = QWidget()
+        kbd_times = QGridLayout(self.kbd_time_panel)
+        kbd_times.setContentsMargins(0, 0, 0, 0)
+        kbd_times.setSpacing(8)
+        kbd_times.addWidget(self.label("kbd_on_time", True), 0, 0)
+        kbd_times.addWidget(self.label("kbd_off_time", True), 0, 1)
+        for column, key in enumerate(("kbd_on_time", "kbd_off_time")):
+            control = QTimeEdit(QTime.fromString(self.data[key], "HH:mm"))
+            control.setDisplayFormat("HH:mm")
+            kbd_times.addWidget(control, 1, column)
+            self.controls[key] = control
+        body.addWidget(self.kbd_time_panel)
+        body.addWidget(self.label("kbd_tip", True))
+
     def screen_slider(self, body, key, low, high, step, suffix):
         row = QHBoxLayout()
-        row.setSpacing(9)
+        row.setSpacing(6)
         caption = self.label(key, True)
-        caption.setMinimumWidth(125)
+        caption.setMinimumWidth(116)
         row.addWidget(caption)
         slider = QSlider(Qt.Horizontal)
         slider.setRange(low, high)
@@ -1397,7 +2091,7 @@ class ByteAutoTheme(QMainWindow):
         self.controls[key] = slider
         row.addWidget(slider, 1)
         value = QLabel()
-        value.setMinimumWidth(63)
+        value.setMinimumWidth(52)
         value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(value)
         def update_value():
@@ -1558,7 +2252,18 @@ class ByteAutoTheme(QMainWindow):
             self.update_screen(force=True)
         elif any(key in updates for key in ("latitude", "longitude", "light_time", "dark_time", "city")):
             self.update_screen(force=True)
-        if "schedule_kind" in updates:
+        if "kbd_power" in updates:
+            self.update_kbd_panels()
+            self.update_kbd_status()
+            if self.data["kbd_on"]:
+                self.apply_keyboard(True, manual=False)
+        if any(key in updates for key in ("kbd_schedule", "kbd_on_time", "kbd_off_time")):
+            self.kbd_manual_hold = None
+            self.last_kbd_scheduled = None
+            self.kbd_retry_after = 0.0
+            self.update_kbd_panels()
+            self.sync_keyboard_schedule(force=True)
+        if any(key in updates for key in ("schedule_kind", "light_time", "dark_time")):
             self.tick()
 
     def city_edited(self):
@@ -1601,6 +2306,10 @@ class ByteAutoTheme(QMainWindow):
             self.monitor_dialog = None  # rebuild localized monitor labels on next opening
         for index in range(self.schedule.count()):
             self.schedule.setItemText(index, self.t(self.schedule.itemData(index)))
+        for combo in (self.kbd_schedule, self.auto_kbd_schedule):
+            for index in range(combo.count()):
+                kind = combo.itemData(index)
+                combo.setItemText(index, self.t("kbd_sched_" + kind))
         for index in range(self.gpu_interval.count()):
             seconds = self.gpu_interval.itemData(index)
             self.gpu_interval.setItemText(index, f"{seconds} {'sn' if self.language == 'tr' else 's'}")
@@ -1610,9 +2319,12 @@ class ByteAutoTheme(QMainWindow):
         self.update_appearance_label()
         self.update_screen_panels()
         self.update_screen(force=True)
+        self.update_kbd_panels()
+        self.update_kbd_status()
         self.tray_show.setText(self.t("tray_show"))
         self.tray_dark.setText(self.t("tray_dark"))
         self.tray_light.setText(self.t("tray_light"))
+        self.tray_kbd.setText(self.t("tray_kbd_toggle"))
         self.tray_exit.setText(self.t("quit"))
         self.set_status("ready")
 
@@ -1848,14 +2560,143 @@ class ByteAutoTheme(QMainWindow):
                 # WM_DISPLAYCHANGE, WM_DEVICECHANGE, WM_POWERBROADCAST
                 if msg.message in (0x007E, 0x0219, 0x0218):
                     self.display_configuration_changed()
+                if msg.message in (0x0219, 0x0218):
+                    self.kbd_resume_timer.start(2200)
             except (ValueError, TypeError, OSError):
                 pass
         return super().nativeEvent(event_type, message)
+
+    def auto_kbd_schedule_changed(self):
+        kind = self.auto_kbd_schedule.currentData()
+        idx = self.kbd_schedule.findData(kind)
+        if idx >= 0 and self.kbd_schedule.currentIndex() != idx:
+            self.kbd_schedule.setCurrentIndex(idx)
+
+    def expected_kbd_time_state(self):
+        try:
+            now = datetime.datetime.now().time()
+            on_t = datetime.time.fromisoformat(self.data["kbd_on_time"])
+            off_t = datetime.time.fromisoformat(self.data["kbd_off_time"])
+        except ValueError:
+            return None
+        if on_t == off_t:
+            return True
+        if on_t < off_t:
+            return on_t <= now < off_t
+        return now >= on_t or now < off_t
+
+    def update_kbd_panels(self):
+        kind = self.data["kbd_schedule"]
+        if hasattr(self, "kbd_time_panel"):
+            self.kbd_time_panel.setVisible(kind == "time")
+        if hasattr(self, "auto_kbd_schedule"):
+            idx = self.auto_kbd_schedule.findData(kind)
+            if idx >= 0 and self.auto_kbd_schedule.currentIndex() != idx:
+                self.auto_kbd_schedule.blockSignals(True)
+                self.auto_kbd_schedule.setCurrentIndex(idx)
+                self.auto_kbd_schedule.blockSignals(False)
+        if hasattr(self, "auto_kbd_note"):
+            power = self.data["kbd_power"]
+            if kind == "theme":
+                self.auto_kbd_note.setText(self.t("auto_kbd_note_theme", power=power))
+            elif kind == "time":
+                self.auto_kbd_note.setText(self.t(
+                    "auto_kbd_note_time", start=self.data["kbd_on_time"],
+                    end=self.data["kbd_off_time"], power=power))
+            else:
+                self.auto_kbd_note.setText(self.t("auto_kbd_note_manual", power=power))
+
+    def update_kbd_status(self):
+        if not hasattr(self, "kbd_status"):
+            return
+        on = bool(self.data["kbd_on"])
+        self.kbd_on_btn.setChecked(on)
+        self.kbd_off_btn.setChecked(not on)
+        power = self.data["kbd_power"]
+        if self.kbd_detecting:
+            self.kbd_status.setText(self.t("kbd_detecting"))
+            return
+        if not self.kbd_available:
+            self.kbd_status.setText(self.t("kbd_none", power=power))
+            return
+        device = self.kbd_device_name or "Keyboard"
+        if not self.kbd_last_ok:
+            self.kbd_status.setText(self.t("kbd_status_sleep", device=device, power=power))
+        elif on:
+            self.kbd_status.setText(self.t("kbd_status_on", device=device, power=power))
+        else:
+            self.kbd_status.setText(self.t("kbd_status_off", device=device, power=power))
+
+    def apply_keyboard(self, enabled, manual=False):
+        enabled = bool(enabled)
+        if manual and self.data["kbd_schedule"] == "time":
+            self.kbd_manual_hold = self.expected_kbd_time_state()
+        if self.data["kbd_on"] != enabled:
+            self.data["kbd_on"] = enabled
+            registry_set(SETTINGS_KEY, {"kbd_on": enabled})
+        # Turning on always uses the last saved non-zero power (kbd_power).
+        self.update_kbd_status()
+        self.kbd_worker.request_apply(enabled, self.data["kbd_power"])
+
+    def sync_keyboard_schedule(self, force=False):
+        kind = self.data["kbd_schedule"]
+        if kind == "time":
+            desired = self.expected_kbd_time_state()
+            if desired is None:
+                return
+            if force:
+                self.kbd_manual_hold = None
+            elif self.kbd_manual_hold is not None:
+                if desired == self.kbd_manual_hold:
+                    return
+                self.kbd_manual_hold = None
+            if force or desired != self.last_kbd_scheduled:
+                self.last_kbd_scheduled = desired
+                self.apply_keyboard(desired, manual=False)
+        elif kind == "theme" and force:
+            mode = self.expected_mode() or self.last_mode or ("dark" if windows_dark() else "light")
+            self.apply_keyboard(mode == "dark", manual=False)
+
+    def handle_kbd_device_event(self):
+        if not self.kbd_available:
+            self.kbd_worker.request_probe()
+        elif not self.kbd_last_ok or self.data["kbd_schedule"] in ("time", "theme"):
+            self.kbd_worker.request_apply(self.data["kbd_on"], self.data["kbd_power"])
+
+    def receive_kbd_state(self, result):
+        if not isinstance(result, dict):
+            return
+        self.kbd_detecting = False
+        self.kbd_available = bool(result.get("available"))
+        if result.get("name"):
+            self.kbd_device_name = result["name"]
+        if result.get("action") == "probe":
+            self.kbd_last_ok = True
+            if self.kbd_available and self.data["kbd_schedule"] == "manual" and result.get("enabled") is not None:
+                hw_on = bool(result["enabled"])
+                if self.data["kbd_on"] != hw_on:
+                    self.data["kbd_on"] = hw_on
+                    registry_set(SETTINGS_KEY, {"kbd_on": hw_on})
+            self.update_kbd_status()
+            if self.data["kbd_schedule"] == "time":
+                self.sync_keyboard_schedule(force=True)
+            elif self.data["kbd_schedule"] == "theme" and self.data["schedule_kind"] == "manual":
+                self.apply_keyboard(windows_dark(), manual=False)
+        else:
+            self.kbd_last_ok = bool(result.get("ok"))
+            if not self.kbd_last_ok:
+                self.kbd_retry_after = time.monotonic() + 20.0
+            self.update_kbd_status()
 
     def tick(self):
         self.set_ui_theme()
         self.update_appearance_label()
         self.update_screen()
+        self.sync_keyboard_schedule(force=False)
+        if (self.kbd_available and not self.kbd_last_ok
+                and time.monotonic() >= self.kbd_retry_after and idle_seconds() < 15):
+            self.kbd_retry_after = time.monotonic() + 30.0
+            self.kbd_worker.request_apply(self.data["kbd_on"], self.data["kbd_power"])
         if self.is_applying:
             return
         desired = self.expected_mode()
@@ -1947,6 +2788,8 @@ class ByteAutoTheme(QMainWindow):
                 QTimer.singleShot(1800, lambda: self.update_screen(force=True))
                 QTimer.singleShot(4200, lambda: self.update_screen(force=True))
             self.last_mode = mode
+            if self.data["kbd_schedule"] == "theme":
+                self.apply_keyboard(dark, manual=False)
             self.set_ui_theme()
             self.update_appearance_label()
             if wallpaper_problem:
@@ -2034,6 +2877,9 @@ class ByteAutoTheme(QMainWindow):
         self.tray_show = menu.addAction(self.t("tray_show"), self.show_window)
         self.tray_dark = menu.addAction(self.t("tray_dark"), lambda: self.apply_theme("dark", manual=True))
         self.tray_light = menu.addAction(self.t("tray_light"), lambda: self.apply_theme("light", manual=True))
+        self.tray_kbd = menu.addAction(
+            self.t("tray_kbd_toggle"),
+            lambda: self.apply_keyboard(not self.data["kbd_on"], manual=True))
         menu.addSeparator()
         self.tray_exit = menu.addAction(self.t("quit"), self.quit_app)
         self.tray.setContextMenu(menu)
@@ -2061,6 +2907,8 @@ class ByteAutoTheme(QMainWindow):
         if self.monitor_dialog is not None:
             self.monitor_dialog.close()
         self.gamma.restore()
+        self.kbd_worker.stop()
+        self.kbd_worker.wait(3000)
         self.gpu_worker.requestInterruption()
         self.gpu_worker.wait(10000)
         self.tray.hide()
