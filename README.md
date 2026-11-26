@@ -11,6 +11,7 @@ You can also change wallpapers, adjust screen colors, and prevent theme changes 
 - **Automatic theme switching** — Choose specific times or use local sunrise and sunset. Manual switching is always available.
 - **Customize what changes** — Control Windows and app themes separately, with optional accent colors, touch keyboard settings, and color filters.
 - **Light and dark wallpapers** — Pick a different wallpaper for each mode and apply it across connected monitors.
+- **Keyboard light** — Enable disable keyboard light and automate it.
 - **Windows theme files** — Use your own `.theme` files for a more personalized setup.
 - **Comfortable screen colors** — Adjust color temperature and dimming for daytime or nighttime, with smooth transitions and a daily preview graph.
 - **Per-monitor adjustments** — Detect connected displays and set individual color temperature adjustments, dimming, and RGB tint levels for each supported monitor.
