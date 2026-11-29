@@ -32,14 +32,15 @@ from zoneinfo import ZoneInfo
 import psutil
 from astral import LocationInfo
 from astral.sun import sun
-from PySide6.QtCore import Qt, QLocale, QThread, QTime, QTimer, QUrl, Signal
+from PySide6.QtCore import (Qt, QEasingCurve, QLocale, QPointF, QRectF, QSize, QThread, QTime, QTimer,
+                            QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QColorDialog, QDialog, QFileDialog, QScrollArea,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMenu, QProgressBar, QPushButton, QSlider, QSpinBox, QStackedWidget,
-    QSystemTrayIcon, QTimeEdit, QVBoxLayout, QWidget,
+    QSystemTrayIcon, QTimeEdit, QVBoxLayout, QWidget, QGraphicsOpacityEffect,
 )
 
 WINDOWS = sys.platform == "win32"
@@ -133,6 +134,8 @@ TEXT = {
     "general": ("Genel", "General"),
     "screen": ("Ekran", "Screen"),
     "system_heading": ("Sistem Alanları", "System Areas"),
+    "wallpaper_heading": ("Masaüstü Arka Planı", "Desktop Wallpaper"),
+    "theme_heading": ("Windows Tema Dosyası", "Windows Theme File"),
     "short_windows_mode": ("Windows modu", "Windows mode"),
     "short_app_mode": ("Uygulama modu", "App mode"),
     "short_title_accent": ("Başlık / kenarlık rengi", "Title / border accent"),
@@ -171,6 +174,7 @@ TEXT = {
     "screen_note": ("Şehir seçiliyse güneş saatleri, değilse gündüz/gece saatleri kullanılır. HDR veya Gece Işığı etkileyebilir.",
                     "Uses sunrise/sunset when a city is set; otherwise day/night times. HDR or Night light may interfere."),
     "system_ui": ("Sistem temasını izle", "Follow system theme"),
+    "ui_theme_tip": ("Arayüz: {now} · Tıkla → {next}", "Interface: {now} · Click → {next}"),
     "light_ui": ("Açık arayüz", "Light interface"),
     "dark_ui": ("Koyu arayüz", "Dark interface"),
     "dark": ("☾  Koyu Mod", "☾  Dark Mode"),
@@ -246,7 +250,8 @@ TEXT = {
     "kbd_power": ("Işık gücü", "Backlight power"),
     "kbd_schedule_label": ("Otomatik kontrol", "Automatic control"),
     "kbd_sched_manual": ("Manuel (Yalnızca elle aç / kapat)", "Manual (Toggle manually only)"),
-    "kbd_sched_theme": ("Otomasyon ile (Koyu temada aç, açıkta kapat)", "With Automation (On in dark mode, off in light)"),
+    "kbd_sched_theme": ("Temayı izle (Koyu temada aç, açıkta kapat)", "Follow theme (On in dark mode, off in light)"),
+    "kbd_sched_automation": ("Otomasyon zamanlamasını takip et", "Follow the Automation schedule"),
     "kbd_sched_time": ("Belirli saat aralığında aç / kapat", "Turn on / off in time range"),
     "kbd_on_time": ("Açılış saati", "Turn on at"),
     "kbd_off_time": ("Kapanış saati", "Turn off at"),
@@ -259,12 +264,23 @@ TEXT = {
                          "{device} · Keyboard asleep, will apply on activity ({power}%)"),
     "kbd_tip": ("Açıldığında son kaydedilen güç ayarıyla çalışır.",
                 "Turns on using the last saved power setting."),
-    "auto_kbd_note_manual": ("Son kaydedilen güç: %{power} · Kişiselleştirme sekmesinden elle kontrol edilebilir.",
-                             "Last saved power: {power}% · Can be toggled manually in Personalization."),
-    "auto_kbd_note_theme": ("Gece veya akşam koyu temaya geçerken %{power} güçle açılır, açık temada kapanır.",
-                            "Turns on at {power}% power when switching to dark mode, turns off in light mode."),
-    "auto_kbd_note_time": ("Özel saat aralığı etkin ({start} – {end}) · Açılış gücü: %{power}.",
-                           "Custom time range active ({start} – {end}) · Power: {power}%."),
+    "kbd_note_manual": ("Yalnızca yukarıdaki düğmelerle açılıp kapanır.",
+                        "Only toggled with the buttons above."),
+    "kbd_note_theme": ("Windows koyu temaya geçince %{power} güçle açılır, açık temada kapanır (elle geçişler dahil).",
+                       "Turns on at {power}% when Windows goes dark, off in light mode (manual switches included)."),
+    "kbd_note_auto_time": ("Otomasyon: {dark} – {light} arası açık · Güç %{power}",
+                           "Automation: on between {dark} – {light} · Power {power}%"),
+    "kbd_note_auto_sun": ("Otomasyon: gün batımı {set} – gün doğumu {rise} arası açık · Güç %{power}",
+                          "Automation: on from sunset {set} to sunrise {rise} · Power {power}%"),
+    "kbd_note_auto_sun_missing": ("Otomasyon gün doğumu/batımı kullanıyor ama şehir seçilmemiş. Otomasyon sekmesinden şehir arayın.",
+                                  "Automation uses sunrise/sunset but no city is set. Search a city in the Automation tab."),
+    "kbd_note_auto_off": ("Otomasyon zamanlaması kapalı (Manuel). Otomasyon sekmesinden saat veya güneş zamanlaması seçin.",
+                          "Automation schedule is off (Manual). Pick a time or sun schedule in the Automation tab."),
+    "auto_kbd_linked": ("⌨  Klavye ışığı bu zamanlamayı takip ediyor  →",
+                        "⌨  Keyboard backlight follows this schedule  →"),
+    "auto_kbd_unlinked": ("⌨  Klavye ışığını bu zamanlamaya bağla  →",
+                          "⌨  Link keyboard backlight to this schedule  →"),
+    "kbd_go_automation": ("Otomasyona git  →", "Open Automation  →"),
     "tray_kbd_toggle": ("Klavye Işığı Aç / Kapat", "Toggle Keyboard Backlight"),
 }
 
@@ -317,7 +333,7 @@ def load_settings():
                            ("screen_transition", 15, 180),
                            ("kbd_power", 1, 100)):
         data[key] = max(low, min(high, data[key]))
-    if data["kbd_schedule"] not in ("manual", "theme", "time"):
+    if data["kbd_schedule"] not in ("manual", "theme", "automation", "time"):
         data["kbd_schedule"] = "manual"
     if data["ui_theme"] not in ("auto", "light", "dark"):
         data["ui_theme"] = "auto"
@@ -1083,19 +1099,276 @@ def app_icon():
     return icon
 
 
+THEME = {}
+
+
+class FunButton(QPushButton):
+    """QPushButton with an eased hover glow, press dim and a click ripple."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.setCursor(Qt.PointingHandCursor)
+        self._hover = 0.0
+        self._press = 0.0
+        self._ripples = []
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(160)
+        self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._hover_anim.valueChanged.connect(self._set_hover)
+        self._press_anim = QVariantAnimation(self)
+        self._press_anim.setDuration(110)
+        self._press_anim.valueChanged.connect(self._set_press)
+
+    def _set_hover(self, value):
+        self._hover = float(value)
+        self.update()
+
+    def _set_press(self, value):
+        self._press = float(value)
+        self.update()
+
+    @staticmethod
+    def _animate(animation, current, target):
+        animation.stop()
+        animation.setStartValue(current)
+        animation.setEndValue(target)
+        animation.start()
+
+    def enterEvent(self, event):
+        self._animate(self._hover_anim, self._hover, 1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._animate(self._hover_anim, self._hover, 0.0)
+        self._animate(self._press_anim, self._press, 0.0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.isEnabled():
+            self._animate(self._press_anim, self._press, 1.0)
+            ripple = {"pos": event.position(), "t": 0.0}
+            animation = QVariantAnimation(self)
+            animation.setDuration(520)
+            animation.setStartValue(0.0)
+            animation.setEndValue(1.0)
+            animation.setEasingCurve(QEasingCurve.OutQuad)
+
+            def step(value, r=ripple):
+                r["t"] = float(value)
+                self.update()
+
+            def finish(r=ripple, a=animation):
+                if r in self._ripples:
+                    self._ripples.remove(r)
+                a.deleteLater()
+                self.update()
+
+            animation.valueChanged.connect(step)
+            animation.finished.connect(finish)
+            self._ripples.append(ripple)
+            animation.start()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._animate(self._press_anim, self._press, 0.0)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if (not (self._hover or self._press or self._ripples) or not self.isEnabled()
+                or self.objectName() == "link"):
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 7, 7)
+        painter.setClipPath(clip)
+        painter.setPen(Qt.NoPen)
+        is_primary = self.objectName() == "primary"
+        if THEME.get("dark", True) or is_primary:
+            hover = QColor(255, 255, 255, int(26 * self._hover))
+        else:
+            hover = QColor(THEME.get("primary", "#138d9c"))
+            hover.setAlpha(int(24 * self._hover))
+        painter.setBrush(hover)
+        painter.drawRect(rect)
+        if self._press:
+            painter.setBrush(QColor(0, 0, 0, int(38 * self._press)))
+            painter.drawRect(rect)
+        radius_max = math.hypot(rect.width(), rect.height())
+        for ripple in self._ripples:
+            t = ripple["t"]
+            color = QColor(255, 255, 255) if is_primary else QColor(THEME.get("primary", "#39b8bc"))
+            color.setAlpha(int(100 * (1.0 - t)))
+            painter.setBrush(color)
+            r = radius_max * (0.12 + 0.88 * t)
+            painter.drawEllipse(ripple["pos"], r, r)
+        painter.end()
+
+
+class ToggleSwitch(QCheckBox):
+    """A checkbox drawn as an animated pill switch; text stays to the right."""
+
+    TRACK_W, TRACK_H = 32, 18
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.setCursor(Qt.PointingHandCursor)
+        self._pos = 1.0 if self.isChecked() else 0.0
+        self._hover = 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(220)
+        self._anim.setEasingCurve(QEasingCurve.OutBack)
+        self._anim.valueChanged.connect(self._set_pos)
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(140)
+        self._hover_anim.valueChanged.connect(self._set_hover)
+        self.toggled.connect(self._toggled)
+
+    def _set_pos(self, value):
+        self._pos = float(value)
+        self.update()
+
+    def _set_hover(self, value):
+        self._hover = float(value)
+        self.update()
+
+    def _toggled(self, checked):
+        target = 1.0 if checked else 0.0
+        self._anim.stop()
+        if not self.isVisible():
+            self._set_pos(target)
+            return
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def _fade_hover(self, target):
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def enterEvent(self, event):
+        self._fade_hover(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._fade_hover(0.0)
+        super().leaveEvent(event)
+
+    def sizeHint(self):
+        metrics = self.fontMetrics()
+        text_width = metrics.horizontalAdvance(self.text()) if self.text() else 0
+        width = self.TRACK_W + 6 + (9 + text_width if text_width else 0) + 2
+        return QSize(width, max(self.TRACK_H + 10, metrics.height() + 10))
+
+    def minimumSizeHint(self):
+        return QSize(self.TRACK_W + 6, self.sizeHint().height())
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            painter.setOpacity(0.45)
+        primary = QColor(THEME.get("primary", "#39b8bc"))
+        off = QColor(THEME.get("switch_off", "#3a4a5e"))
+        t = max(0.0, min(1.0, self._pos))
+        track = QColor(
+            round(off.red() + (primary.red() - off.red()) * t),
+            round(off.green() + (primary.green() - off.green()) * t),
+            round(off.blue() + (primary.blue() - off.blue()) * t))
+        top = (self.height() - self.TRACK_H) / 2
+        track_rect = QRectF(3, top, self.TRACK_W, self.TRACK_H)
+        painter.setPen(Qt.NoPen)
+        if self._hover:
+            glow = QColor(primary)
+            glow.setAlpha(int(60 * self._hover))
+            painter.setBrush(glow)
+            halo = track_rect.adjusted(-3, -3, 3, 3)
+            painter.drawRoundedRect(halo, halo.height() / 2, halo.height() / 2)
+        painter.setBrush(track)
+        painter.drawRoundedRect(track_rect, self.TRACK_H / 2, self.TRACK_H / 2)
+        base_knob = self.TRACK_H - 6
+        knob = base_knob + 2 * self._hover
+        travel = self.TRACK_W - 6 - base_knob
+        x = track_rect.left() + 3 + self._pos * travel - self._hover
+        painter.setBrush(QColor(0, 0, 0, 40))
+        painter.drawEllipse(QRectF(x, top + (self.TRACK_H - knob) / 2 + 1, knob, knob))
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(QRectF(x, top + (self.TRACK_H - knob) / 2, knob, knob))
+        if self.text():
+            painter.setOpacity(painter.opacity())
+            painter.setPen(QColor(THEME.get("text", "#e8f0fb")))
+            painter.setFont(self.font())
+            text_rect = self.rect().adjusted(int(track_rect.right()) + 9, 0, 0, 0)
+            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft,
+                             self.fontMetrics().elidedText(self.text(), Qt.ElideRight, text_rect.width()))
+        if self.hasFocus() and self.focusReason_visible():
+            painter.setPen(QPen(primary, 1.2))
+            painter.setBrush(Qt.NoBrush)
+            ring = track_rect.adjusted(-2, -2, 2, 2)
+            painter.drawRoundedRect(ring, ring.height() / 2, ring.height() / 2)
+        painter.end()
+
+    def focusReason_visible(self):
+        return QApplication.focusWidget() is self and getattr(self, "_keyboard_focus", False)
+
+    def focusInEvent(self, event):
+        self._keyboard_focus = event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason)
+        super().focusInEvent(event)
+
+
+def arrow_images(color, hover_color):
+    """Render tiny chevron PNGs once per color; QSS can only reference files."""
+    folder = Path(os.environ.get("TEMP") or Path.home()) / APP / "ui"
+    paths = {}
+    for name, up, tint in (("up", True, color), ("down", False, color),
+                           ("up_hover", True, hover_color), ("down_hover", False, hover_color)):
+        path = folder / f"{name}_{tint.lstrip('#')}.png"
+        if not path.is_file():
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                pixmap = QPixmap(18, 12)
+                pixmap.fill(Qt.transparent)
+                painter = QPainter(pixmap)
+                painter.setRenderHint(QPainter.Antialiasing)
+                pen = QPen(QColor(tint), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                painter.setPen(pen)
+                if up:
+                    painter.drawPolyline([QPointF(3, 9), QPointF(9, 3), QPointF(15, 9)])
+                else:
+                    painter.drawPolyline([QPointF(3, 3), QPointF(9, 9), QPointF(15, 3)])
+                painter.end()
+                pixmap.save(str(path), "PNG")
+            except OSError:
+                pass
+        paths[name] = path.as_posix()
+    return paths
+
+
 def stylesheet(dark):
     palette = ({
         "bg": "#0d1119", "card": "#161e2a", "text": "#e8f0fb", "muted": "#a2b4c8",
         "edge": "#324052", "input": "#212d3c", "hover": "#2b3a4c",
         "primary": "#39b8bc", "primary_text": "#07171c", "tab": "#1b2634",
-        "selected": "#324b5c", "positive": "#e6a257",
+        "selected": "#324b5c", "positive": "#e6a257", "switch_off": "#3b4a5d",
+        "pressed": "#24364a",
     } if dark else {
         "bg": "#f4f7fb", "card": "#ffffff", "text": "#233548", "muted": "#64788d",
         "edge": "#c8d5e3", "input": "#f9fbff", "hover": "#e2edf7",
         "primary": "#138d9c", "primary_text": "#ffffff", "tab": "#e8eff6",
-        "selected": "#c8e8ed", "positive": "#b46a22",
+        "selected": "#c8e8ed", "positive": "#b46a22", "switch_off": "#b9c8d8",
+        "pressed": "#d3e3f0",
     })
     c = palette
+    THEME.clear()
+    THEME.update(palette, dark=dark)
+    arrows = arrow_images(c["muted"], c["primary"])
     return f"""
         QWidget {{ background: {c['bg']}; color: {c['text']}; font: 9pt 'Segoe UI'; }}
         QMainWindow {{ background: {c['bg']}; }}
@@ -1108,22 +1381,49 @@ def stylesheet(dark):
         QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px;
                              background: {c['input']}; border: 1px solid {c['edge']}; }}
         QCheckBox::indicator:checked {{ background: {c['primary']}; border: 1px solid {c['primary']}; }}
+        QLabel#hint[warn="true"] {{ color: {c['positive']}; }}
+        QLabel#hint[flash="true"] {{ color: {c['primary']}; font-weight: 700; }}
+        QWidget#plain {{ background: transparent; }}
+        QLabel#heading {{ font-weight: 700; }}
         QLineEdit, QTimeEdit, QSpinBox, QComboBox {{
             background: {c['input']}; border: 1px solid {c['edge']}; border-radius: 6px;
             padding: 6px 8px; min-height: 19px;
         }}
+        QLineEdit:hover, QTimeEdit:hover, QSpinBox:hover, QComboBox:hover {{ border-color: {c['primary']}; }}
+        QLineEdit:focus, QTimeEdit:focus, QSpinBox:focus, QComboBox:focus {{
+            border: 1px solid {c['primary']}; background: {c['card']}; }}
+        QTimeEdit, QSpinBox {{ padding-left: 8px; padding-right: 22px; }}
+        QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{
+            subcontrol-origin: border; width: 20px; border: none; background: transparent; }}
+        QAbstractSpinBox::up-button {{ subcontrol-position: top right; border-top-right-radius: 6px; }}
+        QAbstractSpinBox::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 6px; }}
+        QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {{ background: {c['hover']}; }}
+        QAbstractSpinBox::up-arrow {{ image: url({arrows['up']}); width: 9px; height: 6px; }}
+        QAbstractSpinBox::down-arrow {{ image: url({arrows['down']}); width: 9px; height: 6px; }}
+        QAbstractSpinBox::up-arrow:hover {{ image: url({arrows['up_hover']}); }}
+        QAbstractSpinBox::down-arrow:hover {{ image: url({arrows['down_hover']}); }}
+        QComboBox::down-arrow {{ image: url({arrows['down']}); width: 9px; height: 6px; }}
+        QComboBox::down-arrow:hover {{ image: url({arrows['down_hover']}); }}
+        QComboBox[flash="true"] {{ border: 2px solid {c['primary']}; background: {c['selected']}; }}
         QComboBox::drop-down {{ border: none; width: 22px; }}
         QComboBox QAbstractItemView {{ background: {c['card']};
                                       selection-background-color: {c['selected']}; }}
         QPushButton {{ background: {c['tab']}; border: 1px solid {c['edge']};
-                       border-radius: 6px; padding: 7px 10px; font-weight: 600; }}
-        QPushButton:hover {{ background: {c['hover']}; }}
+                       border-radius: 7px; padding: 7px 10px; font-weight: 600; }}
+        QPushButton:hover {{ border-color: {c['primary']}; }}
+        QPushButton:pressed {{ background: {c['pressed']}; padding-top: 8px; padding-bottom: 6px; }}
         QPushButton:checked {{ background: {c['selected']}; border-color: {c['primary']}; }}
-        QPushButton#nav {{ border-radius: 6px; padding: 8px 3px; }}
-        QPushButton#nav:checked {{ background: {c['selected']}; border-color: {c['primary']}; }}
+        QPushButton:disabled {{ color: {c['muted']}; border-color: {c['edge']}; }}
+        QPushButton#nav {{ border-radius: 7px; padding: 8px 3px; }}
+        QPushButton#nav:checked {{ background: {c['primary']}; color: {c['primary_text']};
+                                   border-color: {c['primary']}; }}
         QPushButton#primary {{ background: {c['primary']}; color: {c['primary_text']}; border-color: {c['primary']}; }}
-        QPushButton#primary:hover {{ background: {c['hover']}; color: {c['text']}; }}
+        QPushButton#primary:pressed {{ background: {c['primary']}; }}
+        QPushButton#link {{ background: transparent; border: none; color: {c['primary']};
+                            padding: 2px 2px; text-align: left; }}
+        QPushButton#link:hover {{ text-decoration: underline; }}
         QPushButton#danger {{ color: {c['positive']}; }}
+        QPushButton#danger:hover {{ border-color: {c['positive']}; }}
         QPushButton#mini {{ padding: 5px 7px; min-width: 21px; }}
         QProgressBar {{ background: {c['input']}; border: 1px solid {c['edge']};
                         border-radius: 4px; min-height: 9px; max-height: 9px; text-align: center; }}
@@ -1132,6 +1432,8 @@ def stylesheet(dark):
         QSlider::sub-page:horizontal {{ background: {c['primary']}; border-radius: 3px; }}
         QSlider::handle:horizontal {{ background: {c['primary']}; width: 13px;
                                       margin: -5px 0; border-radius: 6px; }}
+        QSlider::handle:horizontal:hover {{ background: {c['text']}; width: 15px; margin: -6px 0;
+                                            border-radius: 7px; }}
         QScrollArea {{ background: transparent; border: none; }}
         QScrollBar:vertical {{ background: transparent; width: 7px; margin: 2px 0; }}
         QScrollBar::handle:vertical {{ background: {c['edge']}; min-height: 28px; border-radius: 3px; }}
@@ -1464,7 +1766,7 @@ class MonitorSettingsDialog(QDialog):
         self.monitor_select = QComboBox()
         self.monitor_select.currentIndexChanged.connect(self.select_monitor)
         body.addWidget(self.monitor_select)
-        self.enabled = QCheckBox(owner.t("monitor_enabled"))
+        self.enabled = ToggleSwitch(owner.t("monitor_enabled"))
         self.enabled.toggled.connect(self.save)
         body.addWidget(self.enabled)
         self.sliders = {}
@@ -1503,13 +1805,13 @@ class MonitorSettingsDialog(QDialog):
         note.setWordWrap(True)
         body.addWidget(note)
         buttons = QHBoxLayout()
-        choose_tint = QPushButton(owner.t("monitor_pick"))
+        choose_tint = FunButton(owner.t("monitor_pick"))
         choose_tint.clicked.connect(self.choose_tint)
         buttons.addWidget(choose_tint)
-        reset = QPushButton(owner.t("monitor_reset"))
+        reset = FunButton(owner.t("monitor_reset"))
         reset.clicked.connect(self.reset_selected)
         buttons.addWidget(reset)
-        close = QPushButton(owner.t("monitor_close"))
+        close = FunButton(owner.t("monitor_close"))
         close.clicked.connect(self.close)
         buttons.addWidget(close)
         body.addLayout(buttons)
@@ -1672,6 +1974,7 @@ class ByteAutoTheme(QMainWindow):
         self.kbd_last_ok = True
         self.kbd_manual_hold = None
         self.last_kbd_scheduled = None
+        self.last_seen_dark = None
         self.kbd_retry_after = 0.0
         self.gamma = DisplayGamma()
         try:
@@ -1753,15 +2056,20 @@ class ByteAutoTheme(QMainWindow):
         return widget
 
     def button(self, key, primary=False):
-        widget = self.localized_control(QPushButton(), key)
+        widget = self.localized_control(FunButton(), key)
         if primary:
             widget.setObjectName("primary")
         return widget
 
     def checkbox(self, key, text_key=None):
-        widget = self.localized_control(QCheckBox(), text_key or key)
+        widget = self.localized_control(ToggleSwitch(), text_key or key)
         widget.setChecked(self.data[key])
         self.controls[key] = widget
+        return widget
+
+    def heading(self, key):
+        widget = self.label(key)
+        widget.setObjectName("heading")
         return widget
 
     def panel(self):
@@ -1793,7 +2101,7 @@ class ByteAutoTheme(QMainWindow):
         self.localized_control(edit, "no_file", "setPlaceholderText")
         self.controls[key] = edit
         line.addWidget(edit, 1)
-        browse = QPushButton("…")
+        browse = FunButton("…")
         browse.setObjectName("mini")
         browse.setFixedWidth(30)
         browse.clicked.connect(lambda: self.browse_file(edit, file_type))
@@ -1819,23 +2127,13 @@ class ByteAutoTheme(QMainWindow):
         title.setObjectName("title")
         header.addWidget(title, 0, Qt.AlignVCenter)
         header.addStretch()
-        self.theme_buttons = {}
-        self.theme_group = QButtonGroup(self)
-        self.theme_group.setExclusive(True)
-        for mode, symbol, tooltip in (("auto", "◐", "system_ui"),
-                                      ("light", "☀", "light_ui"),
-                                      ("dark", "☾", "dark_ui")):
-            button = QPushButton(symbol)
-            button.setObjectName("mini")
-            button.setFixedWidth(32)
-            button.setCheckable(True)
-            button.setChecked(self.data["ui_theme"] == mode)
-            self.localized_control(button, tooltip, "setToolTip")
-            self.theme_group.addButton(button)
-            self.theme_buttons[mode] = button
-            header.addWidget(button)
-            button.clicked.connect(lambda checked=False, m=mode: self.select_ui_theme(m))
-        self.language_button = QPushButton(self.language.upper())
+        self.theme_button = FunButton()
+        self.theme_button.setObjectName("mini")
+        self.theme_button.setFixedWidth(32)
+        self.theme_button.clicked.connect(self.cycle_ui_theme)
+        header.addWidget(self.theme_button)
+        self.update_theme_button()
+        self.language_button = FunButton(self.language.upper())
         self.language_button.setObjectName("mini")
         self.language_button.setFixedWidth(39)
         self.language_button.clicked.connect(self.toggle_language)
@@ -1851,7 +2149,7 @@ class ByteAutoTheme(QMainWindow):
         navigation.setContentsMargins(0, 0, 0, 0)
         navigation.setSpacing(5)
         for index, name in enumerate(self.TABS):
-            button = self.localized_control(QPushButton(), name)
+            button = self.localized_control(FunButton(), name)
             button.setObjectName("nav")
             button.setCheckable(True)
             button.setChecked(index == 0)
@@ -1880,6 +2178,7 @@ class ByteAutoTheme(QMainWindow):
             if name in ("screen", "personalization"):
                 # Extra monitor and personalization controls remain accessible within the fixed window.
                 scroll = QScrollArea(page)
+                setattr(self, name + "_scroll", scroll)
                 scroll.setWidgetResizable(True)
                 scroll.setFrameShape(QFrame.NoFrame)
                 scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -1909,6 +2208,21 @@ class ByteAutoTheme(QMainWindow):
     def tab_changed(self, index):
         if 0 <= index < len(self.TABS):
             self.tab_buttons[self.TABS[index]].setChecked(True)
+            if self.TABS[index] == "personalization":
+                self.update_kbd_panels()
+        page = self.pages.widget(index)
+        if page is None or not self.isVisible():
+            return
+        effect = QGraphicsOpacityEffect(page)
+        page.setGraphicsEffect(effect)
+        fade = QVariantAnimation(page)
+        fade.setDuration(170)
+        fade.setStartValue(0.25)
+        fade.setEndValue(1.0)
+        fade.setEasingCurve(QEasingCurve.OutCubic)
+        fade.valueChanged.connect(lambda value, e=effect: e.setOpacity(float(value)))
+        fade.finished.connect(lambda p=page: p.setGraphicsEffect(None))
+        fade.start(QVariantAnimation.DeleteWhenStopped)
 
     def make_quick(self, body):
         self.current_label = QLabel()
@@ -1933,6 +2247,7 @@ class ByteAutoTheme(QMainWindow):
         body.addWidget(self.schedule)
 
         self.time_panel = QWidget()
+        self.time_panel.setObjectName("plain")
         times = QGridLayout(self.time_panel)
         times.setContentsMargins(0, 0, 0, 0)
         times.setSpacing(8)
@@ -1946,6 +2261,7 @@ class ByteAutoTheme(QMainWindow):
         body.addWidget(self.time_panel)
 
         self.sun_panel = QWidget()
+        self.sun_panel.setObjectName("plain")
         sun_layout = QVBoxLayout(self.sun_panel)
         sun_layout.setContentsMargins(0, 0, 0, 0)
         sun_layout.setSpacing(8)
@@ -1962,39 +2278,26 @@ class ByteAutoTheme(QMainWindow):
         sun_layout.addWidget(self.solar_label)
         body.addWidget(self.sun_panel)
 
-        body.addSpacing(8)
-        kbd_section = self.label("kbd_heading")
-        kbd_section.setStyleSheet("font-weight: 700")
-        body.addWidget(kbd_section)
-        self.auto_kbd_schedule = QComboBox()
-        for kind, text_key in (("manual", "kbd_sched_manual"),
-                               ("theme", "kbd_sched_theme"),
-                               ("time", "kbd_sched_time")):
-            self.auto_kbd_schedule.addItem(self.t(text_key), kind)
-        self.auto_kbd_schedule.setCurrentIndex(
-            max(0, self.auto_kbd_schedule.findData(self.data["kbd_schedule"])))
-        self.auto_kbd_schedule.currentIndexChanged.connect(self.auto_kbd_schedule_changed)
-        body.addWidget(self.auto_kbd_schedule)
-        self.auto_kbd_note = QLabel()
-        self.auto_kbd_note.setObjectName("hint")
-        self.auto_kbd_note.setWordWrap(True)
-        body.addWidget(self.auto_kbd_note)
-
+        body.addSpacing(2)
+        self.auto_kbd_link = FunButton()
+        self.auto_kbd_link.setObjectName("link")
+        self.auto_kbd_link.clicked.connect(self.reveal_kbd_schedule)
+        body.addWidget(self.auto_kbd_link, 0, Qt.AlignLeft)
         self.update_schedule_panel()
 
     def make_personalization(self, body):
         body.setSpacing(7)
+        body.addWidget(self.heading("wallpaper_heading"))
         body.addWidget(self.checkbox("wallpaper_enabled"))
         body.addLayout(self.path_field("wallpaper_light", "wall_light", "image"))
         body.addLayout(self.path_field("wallpaper_dark", "wall_dark", "image"))
-        body.addSpacing(5)
+        body.addSpacing(6)
+        body.addWidget(self.heading("theme_heading"))
         body.addWidget(self.checkbox("theme_enabled"))
         body.addLayout(self.path_field("theme_light", "theme_light", "theme"))
         body.addLayout(self.path_field("theme_dark", "theme_dark", "theme"))
         body.addSpacing(5)
-        section = self.label("system_heading")
-        section.setStyleSheet("font-weight: 700")
-        body.addWidget(section)
+        body.addWidget(self.heading("system_heading"))
         systems = QGridLayout()
         systems.setContentsMargins(0, 0, 0, 0)
         systems.setHorizontalSpacing(8)
@@ -2008,9 +2311,7 @@ class ByteAutoTheme(QMainWindow):
         body.addWidget(self.label("system_tip", True))
 
         body.addSpacing(6)
-        kbd_heading = self.label("kbd_heading")
-        kbd_heading.setStyleSheet("font-weight: 700")
-        body.addWidget(kbd_heading)
+        body.addWidget(self.heading("kbd_heading"))
         self.kbd_status = QLabel()
         self.kbd_status.setObjectName("hint")
         self.kbd_status.setWordWrap(True)
@@ -2051,18 +2352,27 @@ class ByteAutoTheme(QMainWindow):
             lambda val: self.kbd_power_value.setText(f"{val} %"))
         body.addLayout(power_row)
 
-        body.addWidget(self.label("kbd_schedule_label", True))
+        self.kbd_schedule_caption = self.label("kbd_schedule_label", True)
+        body.addWidget(self.kbd_schedule_caption)
         self.kbd_schedule = QComboBox()
-        for kind, text_key in (("manual", "kbd_sched_manual"),
-                               ("theme", "kbd_sched_theme"),
-                               ("time", "kbd_sched_time")):
-            self.kbd_schedule.addItem(self.t(text_key), kind)
+        for kind in ("manual", "automation", "theme", "time"):
+            self.kbd_schedule.addItem(self.t("kbd_sched_" + kind), kind)
         self.kbd_schedule.setCurrentIndex(
             max(0, self.kbd_schedule.findData(self.data["kbd_schedule"])))
         self.controls["kbd_schedule"] = self.kbd_schedule
         body.addWidget(self.kbd_schedule)
 
+        self.kbd_note = QLabel()
+        self.kbd_note.setObjectName("hint")
+        self.kbd_note.setWordWrap(True)
+        body.addWidget(self.kbd_note)
+        self.kbd_go_automation = self.button("kbd_go_automation")
+        self.kbd_go_automation.setObjectName("link")
+        self.kbd_go_automation.clicked.connect(lambda: self.go_to_tab("automation"))
+        body.addWidget(self.kbd_go_automation, 0, Qt.AlignLeft)
+
         self.kbd_time_panel = QWidget()
+        self.kbd_time_panel.setObjectName("plain")
         kbd_times = QGridLayout(self.kbd_time_panel)
         kbd_times.setContentsMargins(0, 0, 0, 0)
         kbd_times.setSpacing(8)
@@ -2263,6 +2573,11 @@ class ByteAutoTheme(QMainWindow):
             self.kbd_retry_after = 0.0
             self.update_kbd_panels()
             self.sync_keyboard_schedule(force=True)
+        if any(key in updates for key in ("schedule_kind", "light_time", "dark_time", "city")):
+            self.update_kbd_panels()
+            if self.data["kbd_schedule"] == "automation":
+                self.kbd_manual_hold = None
+                self.sync_keyboard_schedule(force=True)
         if any(key in updates for key in ("schedule_kind", "light_time", "dark_time")):
             self.tick()
 
@@ -2272,10 +2587,26 @@ class ByteAutoTheme(QMainWindow):
             registry_set(SETTINGS_KEY, {"city_confirmed": False})
             self.update_solar_label()
 
+    UI_THEMES = (("auto", "◐", "system_ui"), ("light", "☀", "light_ui"), ("dark", "☾", "dark_ui"))
+
     def select_ui_theme(self, mode):
         self.data["ui_theme"] = mode
         registry_set(SETTINGS_KEY, {"ui_theme": mode})
         self.set_ui_theme(force=True)
+        self.update_theme_button()
+
+    def cycle_ui_theme(self):
+        modes = [mode for mode, _symbol, _key in self.UI_THEMES]
+        current = self.data["ui_theme"] if self.data["ui_theme"] in modes else "auto"
+        self.select_ui_theme(modes[(modes.index(current) + 1) % len(modes)])
+
+    def update_theme_button(self):
+        modes = [mode for mode, _symbol, _key in self.UI_THEMES]
+        index = modes.index(self.data["ui_theme"]) if self.data["ui_theme"] in modes else 0
+        _mode, symbol, key = self.UI_THEMES[index]
+        next_key = self.UI_THEMES[(index + 1) % len(self.UI_THEMES)][2]
+        self.theme_button.setText(symbol)
+        self.theme_button.setToolTip(self.t("ui_theme_tip", now=self.t(key), next=self.t(next_key)))
 
     def set_ui_theme(self, force=False):
         dark = windows_dark() if self.data["ui_theme"] == "auto" else self.data["ui_theme"] == "dark"
@@ -2306,14 +2637,14 @@ class ByteAutoTheme(QMainWindow):
             self.monitor_dialog = None  # rebuild localized monitor labels on next opening
         for index in range(self.schedule.count()):
             self.schedule.setItemText(index, self.t(self.schedule.itemData(index)))
-        for combo in (self.kbd_schedule, self.auto_kbd_schedule):
-            for index in range(combo.count()):
-                kind = combo.itemData(index)
-                combo.setItemText(index, self.t("kbd_sched_" + kind))
+        for index in range(self.kbd_schedule.count()):
+            kind = self.kbd_schedule.itemData(index)
+            self.kbd_schedule.setItemText(index, self.t("kbd_sched_" + kind))
         for index in range(self.gpu_interval.count()):
             seconds = self.gpu_interval.itemData(index)
             self.gpu_interval.setItemText(index, f"{seconds} {'sn' if self.language == 'tr' else 's'}")
         self.language_button.setText(self.language.upper())
+        self.update_theme_button()
         self.update_solar_label()
         self.update_gpu_label()
         self.update_appearance_label()
@@ -2416,6 +2747,9 @@ class ByteAutoTheme(QMainWindow):
         self.last_mode = None
         self.update_screen(force=True)
         self.set_status("city_found", city=city)
+        self.update_kbd_panels()
+        if self.data["kbd_schedule"] == "automation":
+            self.sync_keyboard_schedule(force=True)
         if self.data["schedule_kind"] == "sun":
             self.tick()
 
@@ -2566,12 +2900,6 @@ class ByteAutoTheme(QMainWindow):
                 pass
         return super().nativeEvent(event_type, message)
 
-    def auto_kbd_schedule_changed(self):
-        kind = self.auto_kbd_schedule.currentData()
-        idx = self.kbd_schedule.findData(kind)
-        if idx >= 0 and self.kbd_schedule.currentIndex() != idx:
-            self.kbd_schedule.setCurrentIndex(idx)
-
     def expected_kbd_time_state(self):
         try:
             now = datetime.datetime.now().time()
@@ -2585,26 +2913,103 @@ class ByteAutoTheme(QMainWindow):
             return on_t <= now < off_t
         return now >= on_t or now < off_t
 
+    def expected_kbd_scheduled_state(self):
+        """Desired backlight state for scheduled kinds, or None when undecidable."""
+        kind = self.data["kbd_schedule"]
+        if kind == "time":
+            return self.expected_kbd_time_state()
+        if kind == "automation":
+            mode = self.expected_mode()
+            return None if mode is None else mode == "dark"
+        return None
+
     def update_kbd_panels(self):
         kind = self.data["kbd_schedule"]
-        if hasattr(self, "kbd_time_panel"):
-            self.kbd_time_panel.setVisible(kind == "time")
-        if hasattr(self, "auto_kbd_schedule"):
-            idx = self.auto_kbd_schedule.findData(kind)
-            if idx >= 0 and self.auto_kbd_schedule.currentIndex() != idx:
-                self.auto_kbd_schedule.blockSignals(True)
-                self.auto_kbd_schedule.setCurrentIndex(idx)
-                self.auto_kbd_schedule.blockSignals(False)
-        if hasattr(self, "auto_kbd_note"):
-            power = self.data["kbd_power"]
-            if kind == "theme":
-                self.auto_kbd_note.setText(self.t("auto_kbd_note_theme", power=power))
-            elif kind == "time":
-                self.auto_kbd_note.setText(self.t(
-                    "auto_kbd_note_time", start=self.data["kbd_on_time"],
-                    end=self.data["kbd_off_time"], power=power))
+        if hasattr(self, "auto_kbd_link"):
+            self.auto_kbd_link.setText(self.t("auto_kbd_linked" if kind == "automation"
+                                              else "auto_kbd_unlinked"))
+        if not hasattr(self, "kbd_note"):
+            return
+        self.kbd_time_panel.setVisible(kind == "time")
+        power = self.data["kbd_power"]
+        show_link = False
+        if kind == "automation":
+            schedule = self.data["schedule_kind"]
+            if schedule == "time":
+                text = self.t("kbd_note_auto_time", dark=self.data["dark_time"],
+                              light=self.data["light_time"], power=power)
+            elif schedule == "sun":
+                values = self.sun_times()
+                if values:
+                    _, sunrise, sunset = values
+                    text = self.t("kbd_note_auto_sun", rise=sunrise.strftime("%H:%M"),
+                                  set=sunset.strftime("%H:%M"), power=power)
+                else:
+                    text = self.t("kbd_note_auto_sun_missing")
+                    show_link = True
             else:
-                self.auto_kbd_note.setText(self.t("auto_kbd_note_manual", power=power))
+                text = self.t("kbd_note_auto_off")
+                show_link = True
+        elif kind == "theme":
+            text = self.t("kbd_note_theme", power=power)
+        elif kind == "time":
+            text = self.t("kbd_tip")
+        else:
+            text = self.t("kbd_note_manual")
+        self.kbd_note.setText(text)
+        self.kbd_note.setProperty("warn", show_link)
+        self.kbd_note.style().unpolish(self.kbd_note)
+        self.kbd_note.style().polish(self.kbd_note)
+        self.kbd_go_automation.setVisible(kind == "automation")
+
+    def go_to_tab(self, name):
+        if name in self.TABS:
+            self.pages.setCurrentIndex(self.TABS.index(name))
+
+    def reveal_kbd_schedule(self):
+        """Open Personalization, scroll to the backlight control and blink it."""
+        self.go_to_tab("personalization")
+        QTimer.singleShot(0, lambda: self._scroll_and_flash(
+            self.personalization_scroll, (self.kbd_schedule_caption, self.kbd_schedule)))
+
+    def _scroll_and_flash(self, scroll, widgets):
+        target = widgets[-1]
+        scroll.ensureWidgetVisible(target, 0, 90)
+        self.flash_widgets(widgets)
+
+    def flash_widgets(self, widgets, blinks=3):
+        timer = getattr(self, "_flash_timer", None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+        for widget in getattr(self, "_flash_targets", ()):
+            self._set_flash(widget, False)
+        self._flash_targets = tuple(widgets)
+        state = {"step": 0}
+        timer = QTimer(self)
+        timer.setInterval(230)
+
+        def step():
+            on = state["step"] % 2 == 0 and state["step"] < blinks * 2
+            for widget in self._flash_targets:
+                self._set_flash(widget, on)
+            state["step"] += 1
+            if state["step"] > blinks * 2:
+                timer.stop()
+
+        timer.timeout.connect(step)
+        self._flash_timer = timer
+        step()
+        timer.start()
+
+    @staticmethod
+    def _set_flash(widget, on):
+        if widget.property("flash") == on:
+            return
+        widget.setProperty("flash", on)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
 
     def update_kbd_status(self):
         if not hasattr(self, "kbd_status"):
@@ -2629,8 +3034,9 @@ class ByteAutoTheme(QMainWindow):
 
     def apply_keyboard(self, enabled, manual=False):
         enabled = bool(enabled)
-        if manual and self.data["kbd_schedule"] == "time":
-            self.kbd_manual_hold = self.expected_kbd_time_state()
+        if manual and self.data["kbd_schedule"] in ("time", "automation"):
+            # A manual press wins until the schedule itself flips again.
+            self.kbd_manual_hold = self.expected_kbd_scheduled_state()
         if self.data["kbd_on"] != enabled:
             self.data["kbd_on"] = enabled
             registry_set(SETTINGS_KEY, {"kbd_on": enabled})
@@ -2640,8 +3046,8 @@ class ByteAutoTheme(QMainWindow):
 
     def sync_keyboard_schedule(self, force=False):
         kind = self.data["kbd_schedule"]
-        if kind == "time":
-            desired = self.expected_kbd_time_state()
+        if kind in ("time", "automation"):
+            desired = self.expected_kbd_scheduled_state()
             if desired is None:
                 return
             if force:
@@ -2654,13 +3060,12 @@ class ByteAutoTheme(QMainWindow):
                 self.last_kbd_scheduled = desired
                 self.apply_keyboard(desired, manual=False)
         elif kind == "theme" and force:
-            mode = self.expected_mode() or self.last_mode or ("dark" if windows_dark() else "light")
-            self.apply_keyboard(mode == "dark", manual=False)
+            self.apply_keyboard(windows_dark(), manual=False)
 
     def handle_kbd_device_event(self):
         if not self.kbd_available:
             self.kbd_worker.request_probe()
-        elif not self.kbd_last_ok or self.data["kbd_schedule"] in ("time", "theme"):
+        elif not self.kbd_last_ok or self.data["kbd_schedule"] in ("time", "theme", "automation"):
             self.kbd_worker.request_apply(self.data["kbd_on"], self.data["kbd_power"])
 
     def receive_kbd_state(self, result):
@@ -2678,7 +3083,7 @@ class ByteAutoTheme(QMainWindow):
                     self.data["kbd_on"] = hw_on
                     registry_set(SETTINGS_KEY, {"kbd_on": hw_on})
             self.update_kbd_status()
-            if self.data["kbd_schedule"] == "time":
+            if self.data["kbd_schedule"] in ("time", "automation"):
                 self.sync_keyboard_schedule(force=True)
             elif self.data["kbd_schedule"] == "theme" and self.data["schedule_kind"] == "manual":
                 self.apply_keyboard(windows_dark(), manual=False)
@@ -2693,6 +3098,12 @@ class ByteAutoTheme(QMainWindow):
         self.update_appearance_label()
         self.update_screen()
         self.sync_keyboard_schedule(force=False)
+        if self.data["kbd_schedule"] == "theme" and not self.is_applying:
+            # Follow theme switches made outside the app (Windows Settings etc.).
+            dark_now = windows_dark()
+            if dark_now != bool(self.data["kbd_on"]) and dark_now != self.last_seen_dark:
+                self.apply_keyboard(dark_now, manual=False)
+            self.last_seen_dark = dark_now
         if (self.kbd_available and not self.kbd_last_ok
                 and time.monotonic() >= self.kbd_retry_after and idle_seconds() < 15):
             self.kbd_retry_after = time.monotonic() + 30.0
