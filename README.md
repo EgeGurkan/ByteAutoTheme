@@ -11,7 +11,7 @@ You can also change wallpapers, adjust screen colors, and prevent theme changes 
 - **Automatic theme switching** — Choose specific times or use local sunrise and sunset. Manual switching is always available.
 - **Customize what changes** — Control Windows and app themes separately, with optional accent colors, touch keyboard settings, and color filters.
 - **Light and dark wallpapers** — Pick a different wallpaper for each mode and apply it across connected monitors.
-- **Keyboard light** — Enable disable keyboard light and automate it.
+- **Keyboard light** — Turn the keyboard backlight on or off and automate it (on supported hardware).
 - **Windows theme files** — Use your own `.theme` files for a more personalized setup.
 - **Comfortable screen colors** — Adjust color temperature and dimming for daytime or nighttime, with smooth transitions and a daily preview graph.
 - **Per-monitor adjustments** — Detect connected displays and set individual color temperature adjustments, dimming, and RGB tint levels for each supported monitor.
@@ -27,15 +27,21 @@ You can also change wallpapers, adjust screen colors, and prevent theme changes 
 
 ## 🚀 Getting Started
 
-### Download Windows executable from releases
+### Download the Windows executable
+
+Download **`ByteAutoTheme.exe`** from the [Releases page](https://github.com/EgeGurkan/ByteAutoTheme/releases) and run it.
 
 ### Run from source
 
 1. Download this repository using **Code → Download ZIP**, then extract it to a folder.
 2. Install [Python](https://www.python.org/downloads/) if you don't already have it.
 3. Open **PowerShell** or **Command Prompt** in the extracted folder.
-4. Install the required packages and then run the py script.
+4. Install the required packages, then run the script:
+
+   ```
    py -m pip install PySide6 psutil astral tzdata
+   py "Byte Auto Theme.py"
+   ```
 
 The project includes the Python application and its icon. No separate configuration file is needed.
 
@@ -77,3 +83,14 @@ Your preferences are saved automatically.
 ## 🤝 Feedback and Contributions
 
 Found a bug or have an idea for an improvement? Feel free to [open an issue](https://github.com/EgeGurkan/ByteAutoTheme/issues). Suggestions and contributions are welcome.
+
+## ⚖️ Disclaimer
+
+- ByteAutoTheme is an independent, non-commercial hobby project. It is **not affiliated with, endorsed by or sponsored by Microsoft Corporation** or any hardware, display or graphics-driver manufacturer. "Windows" and other product names are trademarks of their respective owners and are used only to describe compatibility.
+- The app changes Windows personalization settings, wallpapers, display color/gamma values, startup entries and, on supported hardware, keyboard backlight settings. These changes are made **at your own risk**. Results depend on your hardware, drivers and Windows version.
+- Sunrise and sunset times are calculated estimates and may not be exact. City search uses the third-party Open-Meteo geocoding service when needed, subject to that service's terms.
+- The software is provided **"as is", without warranty of any kind**, express or implied. To the maximum extent permitted by law, the author is not liable for any damages, data loss, system instability or other liability arising from the use of this software. Keep backups of anything you consider important.
+
+## 📜 License
+
+Released under the [MIT License](LICENSE) © 2026 ByteAutoTheme Contributors.
