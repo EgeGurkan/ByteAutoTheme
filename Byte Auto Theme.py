@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 # Support #
 # Update Python # py -m pip install --upgrade pip
 # Install Components # py -m pip install --upgrade PySide6 psutil astral tzdata pyinstaller
-# Compile # py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ByteAutoTheme" --icon "ByteAutoTheme.ICO" --collect-all tzdata --collect-all astral "Byte Auto Theme.py"
+# Compile # py -m PyInstaller --noconfirm --clean --onedir --contents-directory _internal --windowed --name "ByteAutoTheme" --icon "ByteAutoTheme.ICO" --collect-all tzdata --collect-all astral "Byte Auto Theme.py"
 
 import psutil
 from astral import LocationInfo
