@@ -365,6 +365,40 @@ def notify_windows():
         ctypes.windll.user32.SendMessageTimeoutW(
             0xFFFF, 0x001A, 0, ctypes.c_wchar_p(setting), 0x0002, 350,
             ctypes.byref(result))
+    notify_taskbars()
+
+
+def notify_taskbars():
+    """Tell every taskbar (primary and each secondary monitor) to repaint.
+
+    Explorer often refreshes only the primary taskbar (Shell_TrayWnd) after a
+    broadcast, leaving secondary taskbars with the previous accent/mode.
+    """
+    if not WINDOWS:
+        return
+    user32 = ctypes.WinDLL("user32")  # private instance: argtypes stay local
+    user32.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                     ctypes.c_wchar_p, ctypes.c_wchar_p]
+    user32.FindWindowExW.restype = ctypes.c_void_p
+    user32.SendMessageTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
+                                           ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
+                                           ctypes.POINTER(ctypes.c_size_t)]
+    user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+    result = ctypes.c_size_t()
+    for cls in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        hwnd = None
+        while True:
+            hwnd = user32.FindWindowExW(None, hwnd, cls, None)
+            if not hwnd:
+                break
+            for setting in ("ImmersiveColorSet", "TraySettings", "WindowsThemeElement"):
+                buf = ctypes.create_unicode_buffer(setting)
+                user32.SendMessageTimeoutW(hwnd, 0x001A, 0, ctypes.cast(buf, ctypes.c_void_p),
+                                           0x0002, 350, ctypes.byref(result))
+            user32.SendMessageTimeoutW(hwnd, 0x031A, 0, None, 0x0002, 350,
+                                       ctypes.byref(result))  # WM_THEMECHANGED
+            user32.SendMessageTimeoutW(hwnd, 0x0320, 0, None, 0x0002, 350,
+                                       ctypes.byref(result))  # WM_DWMCOLORIZATIONCOLORCHANGED
 
 
 def set_wallpaper_all_monitors(path):
@@ -622,6 +656,10 @@ class KeyboardBacklight:
             ctypes.c_wchar_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
             wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
         self.kernel.CreateFileW.restype = ctypes.c_void_p
+        self.kernel.DeviceIoControl.argtypes = [
+            ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        self.kernel.DeviceIoControl.restype = wintypes.BOOL
         self.kernel.CreateEventW.argtypes = [
             ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, ctypes.c_wchar_p]
         self.kernel.CreateEventW.restype = ctypes.c_void_p
@@ -950,6 +988,51 @@ class KeyboardBacklight:
         except (OSError, subprocess.TimeoutExpired):
             return False
 
+    # Direct ASUS ATKACPI driver access (fallback when the AsAtkWmi_WMNB WMI
+    # provider is broken: class listed but "Invalid class" on query).
+    ATK_IOCTL = 0x0022240C
+    ATK_DSTS = 0x53545344
+    ATK_DEVS = 0x53564544
+    ATK_KBD_BRIGHTNESS = 0x00050021
+
+    def _atk_call(self, method, device_id, value=0):
+        handle = self.kernel.CreateFileW("\\\\.\\ATKACPI", 0xC0000000, 3, None, 3, 0x80, None)
+        if not self._valid_handle(handle):
+            return None
+        try:
+            inbuf = struct.pack("<IIII", method, 8, device_id, value)
+            in_arr = (ctypes.c_ubyte * len(inbuf)).from_buffer_copy(inbuf)
+            out_arr = (ctypes.c_ubyte * 16)()
+            returned = self.wintypes.DWORD(0)
+            ok = self.kernel.DeviceIoControl(handle, self.ATK_IOCTL, in_arr, len(inbuf),
+                                             out_arr, 16, ctypes.byref(returned), None)
+            if not ok:
+                return None
+            return struct.unpack_from("<i", bytes(out_arr), 0)[0]
+        finally:
+            self.kernel.CloseHandle(handle)
+
+    def _probe_asus_atk(self):
+        try:
+            status = self._atk_call(self.ATK_DSTS, self.ATK_KBD_BRIGHTNESS)
+        except (OSError, AttributeError, ctypes.ArgumentError):
+            status = None
+        # DSTS bit 0x00010000 = device present.
+        if status is None or status in (-1, -2) or not (status & 0x00010000):
+            return None, None
+        info = {"backend": "asus_atk", "name": "ASUS Keyboard Backlight", "max_level": 3}
+        level = status & 0x7F
+        return info, {"ok": True, "available": True, "name": info["name"],
+                      "enabled": level > 0, "power": round(level * 100 / 3) if level else None}
+
+    def _write_asus_atk(self, enabled, power):
+        hw_level = 0 if not enabled else max(1, min(3, math.ceil(max(1, min(100, int(power))) * 3 / 100)))
+        try:
+            res = self._atk_call(self.ATK_DEVS, self.ATK_KBD_BRIGHTNESS, 0x80 | hw_level)
+        except (OSError, AttributeError, ctypes.ArgumentError):
+            return False
+        return res is not None and res != 0xFFFFFFFE and res not in (-1, -2)
+
     def _probe_lamparray_keyboard(self, interfaces):
         for item in interfaces:
             if item["usage_page"] != 0x0059 or item["usage"] != 0x0001:
@@ -995,6 +1078,8 @@ class KeyboardBacklight:
             info, state = self._probe_lamparray_keyboard(interfaces)
         if not info:
             info, state = self._probe_asus_wmi()
+        if not info:
+            info, state = self._probe_asus_atk()
         self.device = info
         if info and state:
             return state
@@ -1018,6 +1103,12 @@ class KeyboardBacklight:
                     ok = self._write_logitech(self.device, enabled, power)
         elif backend == "asus_wmi":
             ok = self._write_asus_wmi(enabled, power)
+            if not ok:
+                ok = self._write_asus_atk(enabled, power)
+                if ok:
+                    self.device = dict(self.device, backend="asus_atk")
+        elif backend == "asus_atk":
+            ok = self._write_asus_atk(enabled, power)
         elif backend == "lamparray":
             ok = self._write_lamparray(enabled, power)
         return {
@@ -3184,6 +3275,10 @@ class ByteAutoTheme(QMainWindow):
                     wallpaper_problem = (not Path(wallpaper).is_file() or
                                          not set_wallpaper_all_monitors(wallpaper))
             notify_windows()
+            # Explorer applies taskbar accent asynchronously; secondary
+            # taskbars often miss the first notification.
+            for delay in (800, 2500):
+                QTimer.singleShot(delay, notify_taskbars)
             # Reconcile color ramps across all monitors after Windows applies
             # a theme; delayed passes handle asynchronous per-display resets.
             if self.data["wallpaper_enabled"] and not wallpaper_problem:
