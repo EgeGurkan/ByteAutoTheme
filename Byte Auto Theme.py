@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import ctypes
 import datetime as datetime
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -26,15 +28,21 @@ from zoneinfo import ZoneInfo
 
 # Support #
 # Update Python # py -m pip install --upgrade pip
-# Install Components # py -m pip install --upgrade PySide6 psutil astral tzdata pyinstaller
-# Compile # py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ByteAutoTheme" --icon "ByteAutoTheme.ICO" --collect-all tzdata --collect-all astral "Byte Auto Theme.py"
+# Install Components # py -m pip install --upgrade PySide6 psutil astral tzdata imageio-ffmpeg pillow pyinstaller
+# Compile # py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ByteAutoTheme" --icon "ByteAutoTheme.ICO" --version-file "version_info.txt" --collect-all tzdata --collect-all astral --collect-data imageio_ffmpeg --hidden-import PIL.Image --hidden-import PIL.DdsImagePlugin "Byte Auto Theme.py"
 
 import psutil
 from astral import LocationInfo
 from astral.sun import sun
-from PySide6.QtCore import (Qt, QEasingCurve, QLocale, QPointF, QRectF, QSize, QThread, QTime, QTimer,
-                            QUrl, QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import (Qt, QEasingCurve, QLocale, QObject, QPointF, QRect, QRectF, QSize,
+                            QThread, QTime, QTimer, QUrl, QVariantAnimation, Signal)
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QMovie, QPainter, QPainterPath, QPen, QPixmap
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
+    QT_MULTIMEDIA_OK = True
+except ImportError:
+    QAudioOutput = QMediaPlayer = QVideoSink = None
+    QT_MULTIMEDIA_OK = False
 from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QColorDialog, QDialog, QFileDialog, QScrollArea,
@@ -46,8 +54,10 @@ from PySide6.QtWidgets import (
 WINDOWS = sys.platform == "win32"
 if WINDOWS:
     import winreg
+    os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
-APP = "ByteAutoTheme"
+APP = "ByteAutoTheme"  # registry / startup identifier, do not rename
+DISPLAY_NAME = "Byte Auto Theme"  # name shown in the system tray
 SETTINGS_KEY = r"Software\ByteAutoTheme"
 PERSONALIZE = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 DWM = r"Software\Microsoft\Windows\DWM"
@@ -62,6 +72,9 @@ DEFAULTS = {
     "windows_mode": True, "app_mode": True, "title_accent": False,
     "taskbar_accent": False, "touch_theme": False, "color_filter": False,
     "wallpaper_enabled": False, "wallpaper_light": "", "wallpaper_dark": "",
+    "wallpaper_same": False,
+    "wallpaper_fps": 30, "wallpaper_audio": False, "wallpaper_fit": "fill",
+    "wallpaper_pause_fullscreen": True, "wallpaper_monitors": "{}",
     "theme_enabled": False, "theme_light": "", "theme_dark": "",
     "game_guard": False, "gpu_threshold": 30, "gpu_interval": 6,
     "apps_guard": False, "blocked_apps": "", "idle_guard": False,
@@ -195,8 +208,44 @@ TEXT = {
     "solar_result": ("Doğuş {rise}  ·  Batış {set}", "Sunrise {rise}  ·  Sunset {set}"),
     "solar_failed": ("Güneş saatleri hesaplanamadı.", "Sunrise/sunset could not be calculated."),
     "wallpaper_enabled": ("Masaüstü arka planını değiştir", "Change desktop wallpaper"),
+    "wallpaper_same": ("Her ikisine de uygula", "Apply to both modes"),
+    "wall_pick_light": ("☀  Açık Tema", "☀  Light Mode"),
+    "wall_pick_dark": ("☾  Koyu Tema", "☾  Dark Mode"),
+    "wall_pick_both": ("Dosya Seç", "Choose File"),
     "wall_light": ("Açık arka plan", "Light wallpaper"),
     "wall_dark": ("Koyu arka plan", "Dark wallpaper"),
+    "wallpaper_fps": ("FPS sınırı", "FPS limit"),
+    "wallpaper_fps_orig": ("Orijinal", "Original"),
+    "wallpaper_audio": ("Ses açık", "Audio on"),
+    "wallpaper_fit": ("Yerleşim", "Fit mode"),
+    "fit_fill": ("Doldur", "Fill"),
+    "fit_fit": ("Sığdır", "Fit"),
+    "fit_stretch": ("Uzat", "Stretch"),
+    "fit_tile": ("Döşe", "Tile"),
+    "fit_span": ("Genişlet (Tüm ekranlar)", "Span (All displays)"),
+    "fit_center": ("Ortala", "Center"),
+    "fit_default": ("Genel ayarı kullan", "Use global setting"),
+    "wallpaper_pause_fullscreen": ("Tam ekranda ilgili monitörü duraklat", "Pause monitor on fullscreen"),
+    "wallpaper_monitor_options": ("Monitöre Özel Duvar Kağıdı Ayarları…", "Per-Monitor Wallpaper Settings…"),
+    "wallpaper_monitor_enabled": ("Bu monitörde canlı duvar kağıdı etkin", "Enable live wallpaper on this monitor"),
+    "wallpaper_monitor_fit": ("Bu monitör için yerleşim", "Fit mode for this monitor"),
+    "wallpaper_monitor_note": (
+        "Genel yerleşim 'Genişlet' seçiliyse etkin monitörler tek tuvalde birleşir. "
+        "Tam ekran uygulama yalnızca bulunduğu monitörü duraklatır.",
+        "When global fit is 'Span', enabled monitors share one continuous canvas. "
+        "A fullscreen app pauses only the monitor it occupies.",
+    ),
+    "wallpaper_monitor_reset": ("Monitörü Sıfırla", "Reset Monitor"),
+    "choose_wallpaper": ("Duvar kağıdı seç (Resim, GIF, Video, Wallpaper Engine)",
+                         "Choose wallpaper (Image, GIF, Video, Wallpaper Engine)"),
+    "wallpaper_status_live": ("Canlı duvar kağıdı · {fps} · {audio}", "Live wallpaper · {fps} · {audio}"),
+    "wallpaper_status_we": ("Wallpaper Engine üzerinden çalışıyor", "Running via Wallpaper Engine"),
+    "wallpaper_status_we_missing": ("Bu sahne/web paketi için Wallpaper Engine kurulu olmalı.",
+                                    "Wallpaper Engine must be installed for this scene/web package."),
+    "wallpaper_status_converting": ("Video uyumlu formata dönüştürülüyor…", "Converting video to compatible format…"),
+    "wallpaper_status_error": ("Medya oynatılamadı veya desteklenmiyor.", "Media could not be played or is unsupported."),
+    "wallpaper_audio_on": ("Ses açık", "Audio on"),
+    "wallpaper_audio_off": ("Sessiz", "Muted"),
     "theme_enabled": ("Windows tema dosyası kullan (.theme)", "Use Windows theme files (.theme)"),
     "theme_light": ("Açık tema", "Light theme"),
     "theme_dark": ("Koyu tema", "Dark theme"),
@@ -237,7 +286,6 @@ TEXT = {
     "invalid_file": ("Seçilen dosya bulunamadı", "Selected file not found"),
     "apply_failed": ("Tema uygulanamadı", "Could not apply theme"),
     "windows_only": ("Windows 10/11 gerekli", "Requires Windows 10/11"),
-    "tray_show": ("Pencereyi Aç", "Show Window"),
     "tray_dark": ("Koyu Mod", "Dark Mode"),
     "tray_light": ("Açık Mod", "Light Mode"),
     "choose_image": ("Görsel Seç", "Choose Image"),
@@ -331,8 +379,11 @@ def load_settings():
                            ("screen_manual_kelvin", 2700, 7500),
                            ("screen_night_dim", 0, 30),
                            ("screen_transition", 15, 180),
-                           ("kbd_power", 1, 100)):
+                           ("kbd_power", 1, 100),
+                           ("wallpaper_fps", 0, 120)):
         data[key] = max(low, min(high, data[key]))
+    if data["wallpaper_fit"] not in ("fill", "fit", "stretch", "tile", "span", "center"):
+        data["wallpaper_fit"] = "fill"
     if data["kbd_schedule"] not in ("manual", "theme", "automation", "time"):
         data["kbd_schedule"] = "manual"
     if data["ui_theme"] not in ("auto", "light", "dark"):
@@ -454,6 +505,1179 @@ def set_wallpaper_all_monitors(path):
             release(instance)
         if initialized in (0, 1):
             ole32.CoUninitialize()
+
+
+STATIC_WALLPAPER_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".jfif", ".tif", ".tiff"}
+GIF_WALLPAPER_EXTS = {".gif"}
+VIDEO_WALLPAPER_EXTS = {".mp4", ".mkv", ".avi", ".webm", ".mov", ".m4v"}
+
+
+def _lz4_decompress(src: bytes, expected_size: int) -> bytes:
+    """Pure-Python LZ4 raw block decompressor for Wallpaper Engine .tex mipmaps."""
+    out = bytearray()
+    i = 0
+    n = len(src)
+    while i < n:
+        token = src[i]
+        i += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                lit_len += b
+                if b != 255:
+                    break
+        if lit_len:
+            out.extend(src[i:i + lit_len])
+            i += lit_len
+        if i >= n:
+            break
+        if i + 2 > n:
+            break
+        offset = src[i] | (src[i + 1] << 8)
+        i += 2
+        if offset <= 0 or offset > len(out):
+            break
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                match_len += b
+                if b != 255:
+                    break
+        start = len(out) - offset
+        if offset >= match_len:
+            out.extend(out[start:start + match_len])
+        else:
+            for k in range(match_len):
+                out.append(out[start + k])
+        if expected_size > 0 and len(out) >= expected_size:
+            break
+    return bytes(out[:expected_size]) if expected_size > 0 else bytes(out)
+
+
+def _detect_media_magic(data: bytes):
+    """Identify standard video/image container from raw bytes; return (kind, ext) or None."""
+    if len(data) < 12:
+        return None
+    if data[:4] == b"\x89PNG":
+        return ("static", ".png")
+    if data[:3] == b"\xff\xd8\xff":
+        return ("static", ".jpg")
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ("gif", ".gif")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ("static", ".webp")
+    if data[:2] == b"BM":
+        return ("static", ".bmp")
+    if data[4:8] == b"ftyp":
+        return ("video", ".mp4")
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return ("video", ".webm")
+    if data[:4] == b"RIFF" and data[8:12] == b"AVI ":
+        return ("video", ".avi")
+    return None
+
+
+def _build_dds_bytes(raw: bytes, width: int, height: int, fourcc: bytes) -> bytes:
+    """Wrap raw DXT1/DXT3/DXT5 blocks in a minimal 128-byte DDS header for Pillow."""
+    # DDS_HEADER: size=124, flags=CAPS|HEIGHT|WIDTH|PIXELFORMAT|LINEARSIZE (0x81007)
+    header = struct.pack(
+        "<4s7I44s8I5I",
+        b"DDS ",
+        124,
+        0x00081007,
+        height,
+        width,
+        len(raw),
+        0,
+        1,
+        b"\x00" * 44,
+        32,         # ddspf.size
+        0x00000004, # DDPF_FOURCC
+        int.from_bytes(fourcc, "little"),
+        0, 0, 0, 0, 0,
+        0x00001000, # DDSCAPS_TEXTURE
+        0, 0, 0, 0,
+    )
+    return header + raw
+
+
+def _decode_tex_payload(data: bytes):
+    """Parse Wallpaper Engine .tex binary and return (kind, ext, out_bytes, width, height) or None."""
+    try:
+        if len(data) < 48 or not data.startswith(b"TEXV"):
+            return None
+        pos = data.find(b"\x00")
+        if pos < 0:
+            return None
+        pos += 1
+        if not data[pos:].startswith(b"TEXI"):
+            return None
+        pos = data.find(b"\x00", pos)
+        if pos < 0:
+            return None
+        pos += 1
+        if pos + 28 > len(data):
+            return None
+        tex_fmt, _flags, tex_w, tex_h, img_w, img_h, _unk = struct.unpack_from("<6iI", data, pos)
+        pos += 28
+        if not data[pos:].startswith(b"TEXB"):
+            return None
+        texb_end = data.find(b"\x00", pos)
+        if texb_end < 0:
+            return None
+        texb_ver = data[pos:texb_end].decode("ascii", errors="ignore")
+        pos = texb_end + 1
+        if pos + 4 > len(data):
+            return None
+        (img_count,) = struct.unpack_from("<i", data, pos)
+        pos += 4
+        is_video_mp4 = 0
+        if texb_ver == "TEXB0003":
+            pos += 4  # free_image_format
+        elif texb_ver == "TEXB0004":
+            if pos + 8 > len(data):
+                return None
+            _fif, is_video_mp4 = struct.unpack_from("<2i", data, pos)
+            pos += 8
+        if img_count <= 0 or pos + 4 > len(data):
+            return None
+        (mip_count,) = struct.unpack_from("<i", data, pos)
+        pos += 4
+        if mip_count <= 0:
+            return None
+        # Read first (highest-res) mipmap
+        if texb_ver in ("TEXB0002", "TEXB0003", "TEXB0004"):
+            if pos + 20 > len(data):
+                return None
+            mw, mh, is_lz4, decomp_size, byte_count = struct.unpack_from("<5i", data, pos)
+            pos += 20
+        else:
+            if pos + 12 > len(data):
+                return None
+            mw, mh, byte_count = struct.unpack_from("<3i", data, pos)
+            is_lz4, decomp_size = 0, 0
+            pos += 12
+        if byte_count <= 0 or pos + byte_count > len(data):
+            return None
+        payload = data[pos:pos + byte_count]
+        if is_lz4:
+            payload = _lz4_decompress(payload, decomp_size)
+
+        if is_video_mp4 == 1 or (len(payload) >= 12 and payload[4:8] == b"ftyp"):
+            return ("video", ".mp4", payload, mw or img_w, mh or img_h)
+
+        magic = _detect_media_magic(payload)
+        if magic is not None:
+            return (magic[0], magic[1], payload, mw or img_w, mh or img_h)
+
+        w = mw or tex_w or img_w
+        h = mh or tex_h or img_h
+        crop_w = img_w if 0 < img_w <= w else w
+        crop_h = img_h if 0 < img_h <= h else h
+        if w <= 0 or h <= 0:
+            return None
+
+        # Raw RGBA8888 (format 0)
+        if tex_fmt == 0 and len(payload) >= w * h * 4:
+            from PySide6.QtCore import QBuffer, QIODevice
+            qimg = QImage(payload, w, h, w * 4, QImage.Format_RGBA8888).copy(0, 0, crop_w, crop_h)
+            buf = QBuffer()
+            buf.open(QIODevice.WriteOnly)
+            if qimg.save(buf, "PNG"):
+                return ("static", ".png", bytes(buf.data()), crop_w, crop_h)
+
+        # DXT5 (4), DXT3 (6), DXT1 (7) via Pillow DDS decoder
+        fourcc_map = {4: b"DXT5", 6: b"DXT3", 7: b"DXT1"}
+        if tex_fmt in fourcc_map:
+            try:
+                import io
+                from PIL import Image
+                dds_bytes = _build_dds_bytes(payload, w, h, fourcc_map[tex_fmt])
+                with Image.open(io.BytesIO(dds_bytes)) as im:
+                    if crop_w != w or crop_h != h:
+                        im = im.crop((0, 0, crop_w, crop_h))
+                    out_buf = io.BytesIO()
+                    im.save(out_buf, format="PNG")
+                    return ("static", ".png", out_buf.getvalue(), crop_w, crop_h)
+            except (ImportError, OSError, ValueError):
+                return None
+    except (struct.error, ValueError, OSError):
+        return None
+    return None
+
+
+def _pkg_entry_score(entry_path: str, kind: str, size: int, width: int = 0, height: int = 0):
+    """Score candidate media inside a .pkg so main background beats particles/masks."""
+    low = entry_path.replace("\\", "/").lower()
+    kind_rank = {"video": 3, "gif": 2, "static": 1}.get(kind, 0)
+    bad_tokens = (
+        "mask", "normal", "bump", "noise", "particle", "lut", "alpha",
+        "opacity", "glow", "spark", "dust", "smoke", "rain", "snow",
+        "cursor", "icon", "thumb", "preview", "effect", "shader", "cloud",
+    )
+    good_tokens = ("background", "wallpaper", "backdrop", "scene", "main", "/bg", "bg.")
+    penalty = -1 if any(tok in low for tok in bad_tokens) else 0
+    bonus = 1 if any(tok in low for tok in good_tokens) else 0
+    pixels = width * height
+    return (kind_rank, penalty, bonus, pixels, size)
+
+
+def extract_pkg_media(pkg_path: Path):
+    """Extract best playable video/GIF/image directly from a Wallpaper Engine .pkg file."""
+    try:
+        st = pkg_path.stat()
+    except OSError:
+        return None
+    sig = f"pkg|{pkg_path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8", errors="ignore")
+    digest = hashlib.sha256(sig).hexdigest()[:20]
+    cache_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP / "cache" / f"pkg_{digest}"
+    manifest_file = cache_dir / "manifest.json"
+    if manifest_file.is_file():
+        try:
+            saved = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("path") and Path(saved["path"]).is_file():
+                return saved
+        except (OSError, ValueError):
+            pass
+
+    entries = []
+    try:
+        with pkg_path.open("rb") as fh:
+            raw_len = fh.read(4)
+            if len(raw_len) < 4:
+                return None
+            (magic_len,) = struct.unpack("<I", raw_len)
+            if magic_len <= 0 or magic_len > 32:
+                return None
+            magic = fh.read(magic_len)
+            if not magic.startswith(b"PKGV"):
+                return None
+            raw_cnt = fh.read(4)
+            if len(raw_cnt) < 4:
+                return None
+            (entry_count,) = struct.unpack("<I", raw_cnt)
+            if entry_count <= 0 or entry_count > 100000:
+                return None
+            for _ in range(entry_count):
+                plen_raw = fh.read(4)
+                if len(plen_raw) < 4:
+                    return None
+                (plen,) = struct.unpack("<I", plen_raw)
+                if plen <= 0 or plen > 4096:
+                    return None
+                epath = fh.read(plen).decode("utf-8", errors="replace")
+                meta = fh.read(8)
+                if len(meta) < 8:
+                    return None
+                offset, length = struct.unpack("<II", meta)
+                entries.append((epath, offset, length))
+            data_start = fh.tell()
+
+            best = None  # (score, kind, ext, payload_bytes, safe_stem)
+            # First pass: direct video / gif / image files
+            for epath, offset, length in entries:
+                if length <= 0:
+                    continue
+                suf = Path(epath).suffix.lower()
+                if suf in VIDEO_WALLPAPER_EXTS:
+                    kind = "video"
+                elif suf in GIF_WALLPAPER_EXTS:
+                    kind = "gif"
+                elif suf in STATIC_WALLPAPER_EXTS:
+                    kind = "static"
+                else:
+                    continue
+                score = _pkg_entry_score(epath, kind, length)
+                if best is None or score > best[0]:
+                    fh.seek(data_start + offset)
+                    payload = fh.read(length)
+                    if payload:
+                        best = (score, kind, suf, payload, Path(epath).stem)
+
+            # Second pass: .tex files (can contain embedded MP4, PNG/JPG/GIF, RGBA, or DXT)
+            if best is None or best[1] == "static":
+                tex_candidates = [
+                    (epath, offset, length)
+                    for epath, offset, length in entries
+                    if Path(epath).suffix.lower() == ".tex" and 48 < length <= 150 * 1024 * 1024
+                ]
+                # Inspect largest .tex files first (limit to top 24 for speed)
+                tex_candidates.sort(key=lambda item: item[2], reverse=True)
+                for epath, offset, length in tex_candidates[:24]:
+                    fh.seek(data_start + offset)
+                    raw_tex = fh.read(length)
+                    decoded = _decode_tex_payload(raw_tex)
+                    if decoded is None:
+                        continue
+                    dkind, dext, dbytes, dw, dh = decoded
+                    score = _pkg_entry_score(epath, dkind, len(dbytes), dw, dh)
+                    if best is None or score > best[0]:
+                        best = (score, dkind, dext, dbytes, Path(epath).stem)
+                        if dkind == "video":
+                            break
+
+            if best is not None:
+                _, kind, ext, payload, stem = best
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                safe_stem = re.sub(r"[^\w.-]+", "_", stem).strip("._") or "media"
+                out_file = cache_dir / f"{safe_stem}{ext}"
+                out_file.write_bytes(payload)
+                result = {"kind": kind, "path": str(out_file.resolve()), "from_pkg": str(pkg_path.resolve())}
+                manifest_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                return result
+    except (OSError, struct.error, ValueError):
+        return None
+
+    # Fallback: sibling preview media in the same folder
+    for preview_name in ("preview.mp4", "preview.webm", "preview.gif", "preview.jpg", "preview.png"):
+        cand = pkg_path.with_name(preview_name)
+        if cand.is_file():
+            suf = cand.suffix.lower()
+            kind = "video" if suf in VIDEO_WALLPAPER_EXTS else ("gif" if suf in GIF_WALLPAPER_EXTS else "static")
+            return {"kind": kind, "path": str(cand.resolve()), "from_pkg": str(pkg_path.resolve())}
+    return None
+
+
+def resolve_wallpaper_source(path_str: str):
+    """Classify a wallpaper path into static, gif, video, or Wallpaper Engine external."""
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.is_file():
+        return None
+    suffix = p.suffix.lower()
+    name_low = p.name.lower()
+
+    if suffix == ".pkg":
+        extracted = extract_pkg_media(p)
+        if extracted is not None:
+            return extracted
+        proj_path = p.with_name("project.json")
+        return {"kind": "we_external", "path": str((proj_path if proj_path.is_file() else p).resolve()), "we_type": "scene"}
+
+    if name_low == "project.json":
+        try:
+            meta = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
+        except (OSError, ValueError, TypeError):
+            meta = {}
+        we_type = str(meta.get("type", "")).strip().casefold() if isinstance(meta, dict) else ""
+        rel_file = str(meta.get("file", "")).strip() if isinstance(meta, dict) else ""
+        proj_dir = p.parent
+        if rel_file:
+            target = proj_dir / rel_file
+            if target.is_file():
+                tsuf = target.suffix.lower()
+                if tsuf in VIDEO_WALLPAPER_EXTS:
+                    return {"kind": "video", "path": str(target.resolve()), "we_project": str(p.resolve())}
+                if tsuf in GIF_WALLPAPER_EXTS:
+                    return {"kind": "gif", "path": str(target.resolve()), "we_project": str(p.resolve())}
+                if tsuf in STATIC_WALLPAPER_EXTS:
+                    return {"kind": "static", "path": str(target.resolve()), "we_project": str(p.resolve())}
+        if we_type == "video":
+            for candidate in sorted(proj_dir.iterdir()):
+                if candidate.is_file() and candidate.suffix.lower() in VIDEO_WALLPAPER_EXTS:
+                    return {"kind": "video", "path": str(candidate.resolve()), "we_project": str(p.resolve())}
+        # Try extracting directly from sibling scene.pkg / *.pkg so Wallpaper Engine is not required
+        pkg_candidates = [proj_dir / "scene.pkg"] + [c for c in sorted(proj_dir.glob("*.pkg")) if c.name.lower() != "scene.pkg"]
+        for pkg_file in pkg_candidates:
+            if pkg_file.is_file():
+                extracted = extract_pkg_media(pkg_file)
+                if extracted is not None:
+                    return extracted
+        return {"kind": "we_external", "path": str(p.resolve()), "we_type": we_type or "scene"}
+
+    if suffix in VIDEO_WALLPAPER_EXTS:
+        return {"kind": "video", "path": str(p.resolve())}
+    if suffix in GIF_WALLPAPER_EXTS:
+        return {"kind": "gif", "path": str(p.resolve())}
+    if suffix in STATIC_WALLPAPER_EXTS:
+        return {"kind": "static", "path": str(p.resolve())}
+    return None
+
+
+def find_wallpaper_engine_exe():
+    """Locate wallpaper64.exe or wallpaper32.exe across Steam libraries."""
+    if not WINDOWS:
+        return None
+    candidates = []
+    steam_path = registry_get(r"Software\Valve\Steam", "SteamPath", "")
+    roots = []
+    if steam_path:
+        roots.append(Path(str(steam_path)))
+    for default_root in (Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")):
+        if default_root not in roots:
+            roots.append(default_root)
+    extra_libs = []
+    for root in list(roots):
+        vdf = root / "steamapps" / "libraryfolders.vdf"
+        if vdf.is_file():
+            try:
+                text = vdf.read_text(encoding="utf-8", errors="ignore")
+                for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+                    lib = Path(match.group(1).replace("\\\\", "\\"))
+                    if lib not in extra_libs:
+                        extra_libs.append(lib)
+            except OSError:
+                pass
+    for base in roots + extra_libs:
+        we_dir = base / "steamapps" / "common" / "wallpaper_engine"
+        candidates.append(we_dir / "wallpaper64.exe")
+        candidates.append(we_dir / "wallpaper32.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def find_ffmpeg_exe():
+    """Find an ffmpeg binary via imageio-ffmpeg or system PATH for codec fallback (e.g. WEBM)."""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except (ImportError, OSError, RuntimeError):
+        pass
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    return None
+
+
+def wallpaper_cache_path(src_path: str) -> Path:
+    p = Path(src_path)
+    st = p.stat()
+    sig = f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8", errors="ignore")
+    digest = hashlib.sha256(sig).hexdigest()[:20]
+    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP / "cache"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / f"{digest}.mp4"
+
+
+class _TranscodeWorker(QThread):
+    finished_path = Signal(str, str)  # (original_path, converted_mp4_path_or_empty)
+
+    def __init__(self, src_path: str, parent=None):
+        super().__init__(parent)
+        self.src_path = src_path
+
+    def run(self):
+        try:
+            target = wallpaper_cache_path(self.src_path)
+            if target.is_file() and target.stat().st_size > 0:
+                self.finished_path.emit(self.src_path, str(target))
+                return
+            ffmpeg = find_ffmpeg_exe()
+            if not ffmpeg:
+                self.finished_path.emit(self.src_path, "")
+                return
+            tmp_out = target.with_suffix(".tmp.mp4")
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-y", "-i", self.src_path,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                    "-c:a", "aac", "-b:a", "192k",
+                    str(tmp_out),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=180,
+            )
+            if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                tmp_out.replace(target)
+                self.finished_path.emit(self.src_path, str(target))
+                return
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.finished_path.emit(self.src_path, "")
+
+
+def run_wallpaper_engine_control(args):
+    exe = find_wallpaper_engine_exe()
+    if not exe:
+        return False
+    try:
+        subprocess.Popen(
+            [exe, "-control", *args],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return True
+    except OSError:
+        return False
+
+
+def enumerate_desktop_monitors():
+    """Enumerate connected Windows displays in physical desktop pixel coordinates."""
+    if not WINDOWS:
+        return []
+    from ctypes import wintypes
+
+    class _MonitorInfoEx(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    class _DisplayDevice(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("DeviceName", wintypes.WCHAR * 32),
+            ("DeviceString", wintypes.WCHAR * 128),
+            ("StateFlags", wintypes.DWORD),
+            ("DeviceID", wintypes.WCHAR * 128),
+            ("DeviceKey", wintypes.WCHAR * 128),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    cb_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                 ctypes.POINTER(wintypes.RECT), ctypes.c_ssize_t)
+    user32.EnumDisplayMonitors.argtypes = [ctypes.c_void_p, ctypes.c_void_p, cb_type, ctypes.c_ssize_t]
+    user32.EnumDisplayMonitors.restype = ctypes.c_int
+    user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.GetMonitorInfoW.restype = ctypes.c_int
+    user32.EnumDisplayDevicesW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint, ctypes.POINTER(_DisplayDevice), ctypes.c_uint]
+    user32.EnumDisplayDevicesW.restype = ctypes.c_int
+
+    result = []
+
+    def receive(monitor, _hdc, _rect, _ctx):
+        info = _MonitorInfoEx()
+        info.cbSize = ctypes.sizeof(info)
+        if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            dev_name = info.szDevice
+            rc = info.rcMonitor
+            w = rc.right - rc.left
+            h = rc.bottom - rc.top
+            primary = bool(info.dwFlags & 1)
+            friendly = dev_name.replace("\\\\.\\", "")
+            dd = _DisplayDevice()
+            dd.cb = ctypes.sizeof(dd)
+            if user32.EnumDisplayDevicesW(dev_name, 0, ctypes.byref(dd), 0) and dd.DeviceString.strip():
+                friendly = f"{dd.DeviceString.strip()} ({friendly})"
+            if primary:
+                friendly = f"{friendly} ★"
+            result.append({
+                "id": dev_name,
+                "label": f"{friendly} · {w}×{h}",
+                "rect": (int(rc.left), int(rc.top), int(w), int(h)),
+                "primary": primary,
+            })
+        return 1
+
+    user32.EnumDisplayMonitors(None, None, cb_type(receive), 0)
+    result.sort(key=lambda m: (not m["primary"], m["rect"][0], m["rect"][1]))
+    return result
+
+
+def get_desktop_wallpaper_host():
+    """Return (parent_hwnd, insert_after_hwnd) behind desktop icons on Win10 & Win11 24H2+/26H2."""
+    if not WINDOWS:
+        return (0, 0)
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    progman = user32.FindWindowW("Progman", None)
+    if not progman:
+        return (0, 0)
+    res = ctypes.c_ulong()
+    user32.SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, 0, 1000, ctypes.byref(res))
+    user32.SendMessageTimeoutW(progman, 0x052C, 0, 0, 0, 1000, ctypes.byref(res))
+
+    # Win10 / Win11 <=23H2: SHELLDLL_DefView is inside a top-level WorkerW,
+    # and our target is the sibling WorkerW right after it.
+    sibling_workerw = [0]
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    def enum_cb(hwnd, _lp):
+        if hwnd != progman:
+            sv = user32.FindWindowExW(hwnd, None, "SHELLDLL_DefView", None)
+            if sv:
+                ww = user32.FindWindowExW(None, hwnd, "WorkerW", None)
+                if ww:
+                    sibling_workerw[0] = int(ww)
+                    return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+    if sibling_workerw[0]:
+        return (sibling_workerw[0], 0)
+
+    # Win11 24H2 / 25H2 / 26H2 raised desktop: Progman directly hosts both
+    # SHELLDLL_DefView (icons) and WorkerW (wallpaper). Parenting to Progman and
+    # placing immediately after SHELLDLL_DefView puts us cleanly behind icons.
+    defview = user32.FindWindowExW(progman, None, "SHELLDLL_DefView", None)
+    if defview:
+        return (int(progman), int(defview))
+    return (int(progman), 0)
+
+
+def refresh_desktop_surface():
+    """Force Windows desktop (Progman/WorkerW) to repaint after detaching live wallpaper."""
+    if not WINDOWS:
+        return
+    user32 = ctypes.windll.user32
+    progman = user32.FindWindowW("Progman", None)
+    if progman:
+        user32.InvalidateRect(progman, None, True)
+        user32.UpdateWindow(progman)
+        ww = user32.FindWindowExW(progman, None, "WorkerW", None)
+        if ww:
+            user32.InvalidateRect(ww, None, True)
+            user32.UpdateWindow(ww)
+
+
+def detect_fullscreen_monitors(monitors, ignore_hwnds):
+    """Return set of monitor IDs currently covered by a fullscreen window (or all if locked)."""
+    if not WINDOWS or not monitors:
+        return set()
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    try:
+        dwmapi = ctypes.windll.dwmapi
+    except OSError:
+        dwmapi = None
+
+    # Workstation lock / UAC desktop check
+    hdesk = user32.OpenInputDesktop(0, False, 0x0001)
+    if not hdesk:
+        return {m["id"] for m in monitors}
+    user32.CloseDesktop(hdesk)
+
+    fullscreen = set()
+    ignore_classes = {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "DV2ControlHost", "Windows.UI.Core.CoreWindow", "EdgeUiInputTopWndClass",
+        "ApplicationManager_ImmersiveShellWindow",
+    }
+    own_pid = os.getpid()
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(hwnd, _lp):
+        ihwnd = int(hwnd)
+        if ihwnd in ignore_hwnds:
+            return True
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == own_pid:
+            return True
+        ex_style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        if ex_style & 0x00000080:  # WS_EX_TOOLWINDOW
+            return True
+        if dwmapi is not None:
+            cloaked = ctypes.c_int(0)
+            if dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+                if cloaked.value != 0:
+                    return True
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, 128)
+        if cls_buf.value in ignore_classes:
+            return True
+        rect = wintypes.RECT()
+        got_rect = False
+        if dwmapi is not None:
+            if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+                got_rect = True
+        if not got_rect:
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w < 200 or h < 200:
+            return True
+        for mon in monitors:
+            if mon["id"] in fullscreen:
+                continue
+            ml, mt, mw, mh = mon["rect"]
+            mr, mb = ml + mw, mt + mh
+            # Covers full monitor area (including borderless fullscreen & maximized-without-taskbar)
+            if (rect.left <= ml + 4 and rect.top <= mt + 4
+                    and rect.right >= mr - 4 and rect.bottom >= mb - 4):
+                fullscreen.add(mon["id"])
+        return len(fullscreen) < len(monitors)
+
+    user32.EnumWindows(WNDENUMPROC(cb), 0)
+    return fullscreen
+
+
+class WallpaperCanvas(QWidget):
+    """Frameless desktop-embedded surface that renders live wallpaper frames on one monitor (or span)."""
+
+    def __init__(self, monitor_ids, phys_rect, fit_mode="fill"):
+        super().__init__(None)
+        self.monitor_ids = list(monitor_ids)
+        self.phys_rect = phys_rect
+        self.fit_mode = fit_mode
+        self.paused = False
+        self._image = None
+        self._attached = False
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+
+    def attach(self):
+        if not WINDOWS:
+            return False
+        from ctypes import wintypes
+
+        host, insert_after = get_desktop_wallpaper_host()
+        if not host:
+            return False
+        self.show()
+        dpr = self.devicePixelRatioF() or 1.0
+        log_w = max(1, int(round(self.phys_rect[2] / dpr)))
+        log_h = max(1, int(round(self.phys_rect[3] / dpr)))
+        self.resize(log_w, log_h)
+        hwnd = int(self.winId())
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+        user32.SetParent.restype = wintypes.HWND
+        user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ScreenToClient.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+
+        GWL_STYLE = -16
+        GWL_EXSTYLE = -20
+        WS_CHILD = 0x40000000
+        WS_VISIBLE = 0x10000000
+        WS_CLIPSIBLINGS = 0x04000000
+        WS_CLIPCHILDREN = 0x02000000
+        WS_POPUP = 0x80000000
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        WS_BORDER = 0x00800000
+        WS_EX_NOACTIVATE = 0x08000000
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_TRANSPARENT = 0x00000020
+
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
+        style = (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_BORDER)) | WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+        user32.SetWindowLongW(hwnd, GWL_STYLE, ctypes.c_long(style & 0xFFFFFFFF).value)
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+        ex_style = ex_style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_long(ex_style & 0xFFFFFFFF).value)
+        user32.SetParent(hwnd, host)
+
+        pt = wintypes.POINT(self.phys_rect[0], self.phys_rect[1])
+        user32.ScreenToClient(host, ctypes.byref(pt))
+        SWP_NOACTIVATE = 0x0010
+        SWP_SHOWWINDOW = 0x0040
+        user32.SetWindowPos(
+            hwnd, insert_after,
+            int(pt.x), int(pt.y), int(self.phys_rect[2]), int(self.phys_rect[3]),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        self.resize(log_w, log_h)
+        self._attached = True
+        return True
+
+    def set_frame(self, image: QImage):
+        if self.paused or image is None or image.isNull():
+            return
+        self._image = image
+        self.update()
+
+    def set_fit_mode(self, fit_mode: str):
+        if self.fit_mode != fit_mode:
+            self.fit_mode = fit_mode
+            self.update()
+
+    def set_paused(self, paused: bool):
+        self.paused = bool(paused)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        rect = self.rect()
+        if self._image is None or self._image.isNull():
+            p.fillRect(rect, Qt.black)
+            p.end()
+            return
+        img = self._image
+        iw, ih = img.width(), img.height()
+        rw, rh = rect.width(), rect.height()
+        if iw <= 0 or ih <= 0 or rw <= 0 or rh <= 0:
+            p.end()
+            return
+        mode = self.fit_mode
+        if mode == "stretch":
+            p.drawImage(rect, img)
+        elif mode == "tile":
+            p.drawTiledPixmap(rect, QPixmap.fromImage(img))
+        elif mode == "center":
+            p.fillRect(rect, Qt.black)
+            x = (rw - iw) // 2
+            y = (rh - ih) // 2
+            p.drawImage(x, y, img)
+        elif mode == "fit":
+            p.fillRect(rect, Qt.black)
+            scale = min(rw / iw, rh / ih)
+            tw, th = int(round(iw * scale)), int(round(ih * scale))
+            x = (rw - tw) // 2
+            y = (rh - th) // 2
+            p.drawImage(QRect(x, y, tw, th), img)
+        else:  # "fill" or "span"
+            scale = max(rw / iw, rh / ih)
+            src_w = min(iw, int(round(rw / scale)))
+            src_h = min(ih, int(round(rh / scale)))
+            src_x = max(0, (iw - src_w) // 2)
+            src_y = max(0, (ih - src_h) // 2)
+            p.drawImage(rect, img, QRect(src_x, src_y, src_w, src_h))
+        p.end()
+
+    def detach(self):
+        if WINDOWS and self._attached:
+            try:
+                hwnd = int(self.winId())
+                ctypes.windll.user32.SetParent(hwnd, 0)
+            except (OSError, RuntimeError):
+                pass
+        self._attached = False
+        self._image = None
+        self.hide()
+        self.close()
+        self.deleteLater()
+
+
+class LiveWallpaperManager(QObject):
+    """Coordinates animated GIF/video desktop playback and hybrid Wallpaper Engine delegation."""
+
+    status_changed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.canvases = []
+        self.monitors = []
+        self.player = None
+        self.audio_out = None
+        self.video_sink = None
+        self.movie = None
+        self.active_kind = "off"
+        self.active_path = ""
+        self.we_started = False
+        self.fps = 30
+        self.audio_enabled = False
+        self.fit_mode = "fill"
+        self.pause_fullscreen = True
+        self.monitor_overrides = {}
+        self._last_frame_ts = 0.0
+        self._decoder_paused = False
+        self._transcode_worker = None
+        self._transcode_tried = False
+        self._fs_timer = QTimer(self)
+        self._fs_timer.setInterval(750)
+        self._fs_timer.timeout.connect(self._check_fullscreen)
+
+    def _clear_playback(self):
+        self._fs_timer.stop()
+        self._decoder_paused = False
+        if self.player is not None:
+            try:
+                self.player.stop()
+                self.player.setSource(QUrl())
+            except RuntimeError:
+                pass
+            self.player.deleteLater()
+            self.player = None
+        if self.audio_out is not None:
+            self.audio_out.deleteLater()
+            self.audio_out = None
+        if self.video_sink is not None:
+            self.video_sink.deleteLater()
+            self.video_sink = None
+        if self.movie is not None:
+            try:
+                self.movie.stop()
+            except RuntimeError:
+                pass
+            self.movie.deleteLater()
+            self.movie = None
+        had_canvases = bool(self.canvases)
+        for canvas in self.canvases:
+            canvas.detach()
+        self.canvases = []
+        if had_canvases:
+            refresh_desktop_surface()
+
+    def _stop_we_if_needed(self):
+        if self.we_started:
+            run_wallpaper_engine_control(["stop"])
+            self.we_started = False
+
+    def stop(self):
+        self._clear_playback()
+        self._stop_we_if_needed()
+        self.active_kind = "off"
+        self.active_path = ""
+
+    def _build_canvases(self):
+        for canvas in self.canvases:
+            canvas.detach()
+        self.canvases = []
+        self.monitors = enumerate_desktop_monitors()
+        enabled_monitors = []
+        for mon in self.monitors:
+            cfg = self.monitor_overrides.get(mon["id"], {})
+            if cfg.get("enabled", True):
+                enabled_monitors.append(mon)
+        if not enabled_monitors:
+            return
+        if self.fit_mode == "span":
+            min_x = min(m["rect"][0] for m in enabled_monitors)
+            min_y = min(m["rect"][1] for m in enabled_monitors)
+            max_x = max(m["rect"][0] + m["rect"][2] for m in enabled_monitors)
+            max_y = max(m["rect"][1] + m["rect"][3] for m in enabled_monitors)
+            canvas = WallpaperCanvas(
+                [m["id"] for m in enabled_monitors],
+                (min_x, min_y, max_x - min_x, max_y - min_y),
+                "span",
+            )
+            if canvas.attach():
+                self.canvases.append(canvas)
+        else:
+            for mon in enabled_monitors:
+                cfg = self.monitor_overrides.get(mon["id"], {})
+                mon_fit = cfg.get("fit", "default")
+                effective_fit = self.fit_mode if mon_fit in ("default", "", None) else mon_fit
+                canvas = WallpaperCanvas([mon["id"]], mon["rect"], effective_fit)
+                if canvas.attach():
+                    self.canvases.append(canvas)
+
+    def apply(self, path_str, fps=30, audio=False, fit_mode="fill",
+              pause_fullscreen=True, monitor_overrides=None):
+        self.fps = max(0, int(fps))
+        self.audio_enabled = bool(audio)
+        self.fit_mode = fit_mode if fit_mode in ("fill", "fit", "stretch", "tile", "span", "center") else "fill"
+        self.pause_fullscreen = bool(pause_fullscreen)
+        self.monitor_overrides = dict(monitor_overrides or {})
+
+        source = resolve_wallpaper_source(path_str)
+        if source is None:
+            self.stop()
+            return "invalid"
+
+        kind = source["kind"]
+        resolved = source["path"]
+
+        if kind == "static":
+            self._clear_playback()
+            self._stop_we_if_needed()
+            self.active_kind = "static"
+            self.active_path = resolved
+            return "static" if set_wallpaper_all_monitors(resolved) else "invalid"
+
+        if kind == "we_external":
+            self._clear_playback()
+            if run_wallpaper_engine_control(["openWallpaper", "-file", resolved]):
+                self.we_started = True
+                self.active_kind = "we_external"
+                self.active_path = resolved
+                return "we"
+            self.active_kind = "off"
+            self.active_path = ""
+            return "we_missing"
+
+        # Live video or GIF played natively
+        self._stop_we_if_needed()
+        self._clear_playback()
+        self._build_canvases()
+        self._last_frame_ts = 0.0
+
+        if kind == "gif":
+            movie = QMovie(resolved)
+            if not movie.isValid():
+                self._clear_playback()
+                return "error"
+            movie.setCacheMode(QMovie.CacheNone)
+            movie.frameChanged.connect(self._on_gif_frame)
+            movie.finished.connect(movie.start)
+            self.movie = movie
+            self.active_kind = "gif"
+            self.active_path = resolved
+            movie.start()
+            if self.pause_fullscreen:
+                self._fs_timer.start()
+            return "live"
+
+        if kind == "video":
+            if not QT_MULTIMEDIA_OK:
+                self._clear_playback()
+                return "error"
+            self._transcode_tried = False
+            self.active_kind = "video"
+            self.active_path = resolved
+            self._start_video_player(resolved)
+            return "live"
+
+        return "invalid"
+
+    def _start_video_player(self, media_path: str):
+        if self.player is not None:
+            try:
+                self.player.stop()
+                self.player.setSource(QUrl())
+            except RuntimeError:
+                pass
+            self.player.deleteLater()
+        if self.audio_out is not None:
+            self.audio_out.deleteLater()
+        if self.video_sink is not None:
+            self.video_sink.deleteLater()
+        self.player = QMediaPlayer(self)
+        self.audio_out = QAudioOutput(self)
+        self.audio_out.setMuted(not self.audio_enabled)
+        self.audio_out.setVolume(1.0)
+        self.video_sink = QVideoSink(self)
+        self.video_sink.videoFrameChanged.connect(self._on_video_frame)
+        self.player.setAudioOutput(self.audio_out)
+        self.player.setVideoSink(self.video_sink)
+        self.player.setLoops(QMediaPlayer.Infinite)
+        self.player.errorOccurred.connect(self._on_media_error)
+        self.player.setSource(QUrl.fromLocalFile(media_path))
+        self.player.play()
+        if self.pause_fullscreen:
+            self._fs_timer.start()
+
+    def update_options(self, fps, audio, fit_mode, pause_fullscreen, monitor_overrides):
+        new_fps = max(0, int(fps))
+        new_audio = bool(audio)
+        new_fit = fit_mode if fit_mode in ("fill", "fit", "stretch", "tile", "span", "center") else "fill"
+        new_pause = bool(pause_fullscreen)
+        new_overrides = dict(monitor_overrides or {})
+
+        layout_changed = (
+            new_fit != self.fit_mode
+            or new_overrides != self.monitor_overrides
+        )
+        self.fps = new_fps
+        self.audio_enabled = new_audio
+        self.fit_mode = new_fit
+        self.pause_fullscreen = new_pause
+        self.monitor_overrides = new_overrides
+
+        if self.active_kind not in ("video", "gif"):
+            return
+        if self.audio_out is not None:
+            self.audio_out.setMuted(not self.audio_enabled)
+        if layout_changed:
+            self._build_canvases()
+        if self.pause_fullscreen:
+            if not self._fs_timer.isActive():
+                self._fs_timer.start()
+            self._check_fullscreen()
+        else:
+            self._fs_timer.stop()
+            for canvas in self.canvases:
+                canvas.set_paused(False)
+            self._set_decoder_paused(False)
+
+    def rebuild_surfaces(self):
+        if self.active_kind in ("video", "gif"):
+            self._build_canvases()
+
+    def _on_media_error(self, _error, _msg=""):
+        if not self._transcode_tried and self.active_kind == "video" and self.active_path:
+            self._transcode_tried = True
+            self.status_changed.emit("converting")
+            worker = _TranscodeWorker(self.active_path, self)
+            worker.finished_path.connect(self._on_transcode_done)
+            self._transcode_worker = worker
+            worker.start()
+            return
+        self.status_changed.emit("error")
+
+    def _on_transcode_done(self, original_path: str, converted_path: str):
+        if original_path != self.active_path or self.active_kind != "video":
+            return
+        if converted_path and Path(converted_path).is_file():
+            self._start_video_player(converted_path)
+            self.status_changed.emit("live")
+        else:
+            self.status_changed.emit("error")
+
+    def _should_emit_frame(self):
+        if self.fps <= 0:
+            return True
+        now = time.perf_counter()
+        min_dt = (1.0 / self.fps) * 0.92
+        if now - self._last_frame_ts < min_dt:
+            return False
+        self._last_frame_ts = now
+        return True
+
+    def _push_image(self, image: QImage):
+        if image is None or image.isNull():
+            return
+        for canvas in self.canvases:
+            if not canvas.paused:
+                canvas.set_frame(image)
+
+    def _on_video_frame(self, frame):
+        if not self.canvases or all(c.paused for c in self.canvases):
+            return
+        if not self._should_emit_frame():
+            return
+        if frame is not None and frame.isValid():
+            self._push_image(frame.toImage())
+
+    def _on_gif_frame(self, _frame_no):
+        if not self.canvases or self.movie is None or all(c.paused for c in self.canvases):
+            return
+        if not self._should_emit_frame():
+            return
+        self._push_image(self.movie.currentImage())
+
+    def _set_decoder_paused(self, paused: bool):
+        if self._decoder_paused == paused:
+            return
+        self._decoder_paused = paused
+        if self.player is not None:
+            if paused:
+                self.player.pause()
+            else:
+                self.player.play()
+        if self.movie is not None:
+            self.movie.setPaused(paused)
+
+    def _check_fullscreen(self):
+        if self.active_kind not in ("video", "gif") or not self.canvases:
+            return
+        ignore = {int(c.winId()) for c in self.canvases}
+        fs_monitors = detect_fullscreen_monitors(self.monitors, ignore)
+        for canvas in self.canvases:
+            if self.fit_mode == "span":
+                # In span mode, pause if all spanned monitors are fullscreen
+                canvas.set_paused(all(mid in fs_monitors for mid in canvas.monitor_ids))
+            else:
+                canvas.set_paused(any(mid in fs_monitors for mid in canvas.monitor_ids))
+        all_paused = all(c.paused for c in self.canvases)
+        self._set_decoder_paused(all_paused)
+        if self.audio_out is not None:
+            # Mute audio whenever user muted it OR any monitor has a fullscreen app
+            self.audio_out.setMuted((not self.audio_enabled) or bool(fs_monitors))
 
 
 def set_color_filter(enabled):
@@ -1190,6 +2414,25 @@ def app_icon():
     return icon
 
 
+def tray_icon():
+    """Draw only the crescent: some taskbars (Smooth) invert icons with dark areas."""
+    outer, inner = QPainterPath(), QPainterPath()
+    outer.addEllipse(4, 4, 56, 56)
+    inner.addEllipse(19, 1, 44, 44)
+    crescent = outer.subtracted(inner)
+    icon = QIcon()
+    for size in (16, 20, 24, 32, 40, 48, 64):
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.scale(size / 64, size / 64)
+        painter.fillPath(crescent, QColor("#edaa54"))
+        painter.end()
+        icon.addPixmap(pixmap)
+    return icon
+
+
 THEME = {}
 
 
@@ -1533,6 +2776,48 @@ def stylesheet(dark):
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
         QToolTip {{ background: {c['card']}; color: {c['text']}; border: 1px solid {c['edge']}; }}
     """
+
+
+class TrayMenu(QMenu):
+    """Windows 11 style tray menu; same colors and spacing as Byte Notes."""
+
+    COLORS = {
+        False: {"back": "#f9f9f9", "text": "#1a1a1c", "hover": "#e8e8ea",
+                "line": "#dedee2", "border": "#d6d6da"},
+        True: {"back": "#272729", "text": "#f0f0f2", "hover": "#3a3a3e",
+               "line": "#3e3e42", "border": "#3a3a3e"},
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # Windows draws the shadow together with the rounded corners.
+        self.setWindowFlag(Qt.NoDropShadowWindowHint, True)
+        self.setMinimumWidth(120)
+
+    def set_dark(self, dark):
+        c = self.COLORS[bool(dark)]
+        self.setStyleSheet(f"""
+            QMenu {{ background: {c['back']}; color: {c['text']}; border: none;
+                     padding: 5px 0px; font: 9.75pt 'Segoe UI'; }}
+            QMenu::item {{ background: transparent; border-radius: 5px;
+                           margin: 2px 5px; padding: 6px 11px 7px 11px; }}
+            QMenu::item:selected {{ background: {c['hover']}; }}
+            QMenu::separator {{ background: {c['line']}; height: 1px; margin: 5px 9px; }}
+        """)
+        if not WINDOWS:
+            return
+        try:
+            dwm = ctypes.WinDLL("dwmapi")
+            handle = ctypes.c_void_p(int(self.winId()))
+            border = QColor(c["border"])
+            color_ref = border.red() | border.green() << 8 | border.blue() << 16
+            # 33: rounded corners, 34: border color. Windows 10 ignores both.
+            for attribute, number in ((33, 2), (34, color_ref)):
+                value = ctypes.c_int(number)
+                dwm.DwmSetWindowAttribute(handle, attribute,
+                                          ctypes.byref(value), ctypes.sizeof(value))
+        except (OSError, AttributeError):
+            pass
 
 
 def kelvin_rgb(kelvin):
@@ -1994,6 +3279,120 @@ class MonitorSettingsDialog(QDialog):
         self.owner.update_screen(force=True)
 
 
+class WallpaperMonitorDialog(QDialog):
+    """Per-monitor enable/disable and fit mode overrides for live wallpapers."""
+
+    FIT_CHOICES = ("default", "fill", "fit", "stretch", "tile", "center")
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.setWindowTitle(owner.t("wallpaper_monitor_options"))
+        self.setMinimumSize(430, 290)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        body = QVBoxLayout(self)
+        body.setSpacing(10)
+        body.addWidget(QLabel(owner.t("monitor_choose")))
+        self.monitor_select = QComboBox()
+        self.monitor_select.currentIndexChanged.connect(self.select_monitor)
+        body.addWidget(self.monitor_select)
+
+        self.enabled = ToggleSwitch(owner.t("wallpaper_monitor_enabled"))
+        self.enabled.toggled.connect(self.save)
+        body.addWidget(self.enabled)
+
+        fit_row = QHBoxLayout()
+        fit_row.setSpacing(8)
+        fit_label = QLabel(owner.t("wallpaper_monitor_fit"))
+        fit_label.setMinimumWidth(145)
+        fit_row.addWidget(fit_label)
+        self.fit_combo = QComboBox()
+        for key in self.FIT_CHOICES:
+            self.fit_combo.addItem(owner.t("fit_" + key), key)
+        self.fit_combo.currentIndexChanged.connect(self.save)
+        fit_row.addWidget(self.fit_combo, 1)
+        body.addLayout(fit_row)
+
+        note = QLabel(owner.t("wallpaper_monitor_note"))
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        body.addWidget(note)
+        body.addStretch(1)
+
+        buttons = QHBoxLayout()
+        reset = FunButton(owner.t("wallpaper_monitor_reset"))
+        reset.clicked.connect(self.reset_selected)
+        buttons.addWidget(reset)
+        close = FunButton(owner.t("monitor_close"))
+        close.clicked.connect(self.close)
+        buttons.addWidget(close)
+        body.addLayout(buttons)
+        self.loading = False
+        self.refresh_monitors()
+
+    def refresh_monitors(self):
+        current_id = self.monitor_select.currentData()
+        self.loading = True
+        self.monitor_select.clear()
+        for mon in enumerate_desktop_monitors():
+            self.monitor_select.addItem(mon["label"], mon["id"])
+        if current_id is not None:
+            idx = self.monitor_select.findData(current_id)
+            if idx >= 0:
+                self.monitor_select.setCurrentIndex(idx)
+        self.loading = False
+        self.select_monitor()
+
+    def select_monitor(self):
+        if self.loading:
+            return
+        mon_id = self.monitor_select.currentData()
+        self.loading = True
+        cfg = self.owner.wallpaper_monitors.get(mon_id, {}) if mon_id else {}
+        enabled = bool(cfg.get("enabled", True))
+        fit = cfg.get("fit", "default")
+        self.enabled.setEnabled(mon_id is not None)
+        self.enabled.setChecked(enabled)
+        idx = self.fit_combo.findData(fit)
+        self.fit_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.fit_combo.setEnabled(mon_id is not None and enabled)
+        self.loading = False
+
+    def save(self, *_args):
+        if self.loading:
+            return
+        mon_id = self.monitor_select.currentData()
+        if not mon_id:
+            return
+        enabled = self.enabled.isChecked()
+        fit = self.fit_combo.currentData() or "default"
+        self.fit_combo.setEnabled(enabled)
+        self.owner.wallpaper_monitors[mon_id] = {"enabled": enabled, "fit": fit}
+        self.owner.store_wallpaper_monitors()
+        self.owner.live_wallpaper.update_options(
+            self.owner.data["wallpaper_fps"],
+            self.owner.data["wallpaper_audio"],
+            self.owner.data["wallpaper_fit"],
+            self.owner.data["wallpaper_pause_fullscreen"],
+            self.owner.wallpaper_monitors,
+        )
+
+    def reset_selected(self):
+        mon_id = self.monitor_select.currentData()
+        if not mon_id:
+            return
+        self.owner.wallpaper_monitors.pop(mon_id, None)
+        self.owner.store_wallpaper_monitors()
+        self.select_monitor()
+        self.owner.live_wallpaper.update_options(
+            self.owner.data["wallpaper_fps"],
+            self.owner.data["wallpaper_audio"],
+            self.owner.data["wallpaper_fit"],
+            self.owner.data["wallpaper_pause_fullscreen"],
+            self.owner.wallpaper_monitors,
+        )
+
+
 class TemperatureGraph(QWidget):
     """Small 24h graph in the Screen tab; no separate dialog or scroll area."""
 
@@ -2074,6 +3473,15 @@ class ByteAutoTheme(QMainWindow):
         except (TypeError, ValueError):
             self.monitor_profiles = {}
         self.monitor_dialog = None
+        try:
+            loaded_wp_mons = json.loads(self.data.get("wallpaper_monitors", "{}"))
+            self.wallpaper_monitors = loaded_wp_mons if isinstance(loaded_wp_mons, dict) else {}
+        except (TypeError, ValueError):
+            self.wallpaper_monitors = {}
+        self.wallpaper_monitor_dialog = None
+        self.live_wallpaper = LiveWallpaperManager(self)
+        self.live_wallpaper.status_changed.connect(self.on_live_wallpaper_error)
+        self.wallpaper_last_state = "off"
         self.last_screen_profile = None
         self.network = QNetworkAccessManager(self)
         self.setWindowTitle(APP)
@@ -2116,6 +3524,11 @@ class ByteAutoTheme(QMainWindow):
         self.update_screen()
         self.update_kbd_panels()
         self.update_kbd_status()
+        self.update_wallpaper_buttons()
+        self.update_wallpaper_status()
+        self.update_wallpaper_status()
+        if self.data["wallpaper_enabled"]:
+            QTimer.singleShot(450, self.apply_current_wallpaper)
         self.kbd_worker.request_probe()
         if self.data["startup"]:
             self.update_startup()
@@ -2380,8 +3793,64 @@ class ByteAutoTheme(QMainWindow):
         body.setSpacing(7)
         body.addWidget(self.heading("wallpaper_heading"))
         body.addWidget(self.checkbox("wallpaper_enabled"))
-        body.addLayout(self.path_field("wallpaper_light", "wall_light", "image"))
-        body.addLayout(self.path_field("wallpaper_dark", "wall_dark", "image"))
+        body.addWidget(self.checkbox("wallpaper_same"))
+
+        self.wall_split_row = QWidget()
+        self.wall_split_row.setObjectName("plain")
+        self.wall_light_btn = FunButton()
+        self.wall_dark_btn = FunButton()
+        self.wall_light_btn.clicked.connect(lambda: self.pick_wallpaper("light"))
+        self.wall_dark_btn.clicked.connect(lambda: self.pick_wallpaper("dark"))
+        split_layout = self.horizontal(self.wall_light_btn, self.wall_dark_btn)
+        self.wall_split_row.setLayout(split_layout)
+        body.addWidget(self.wall_split_row)
+
+        self.wall_both_btn = FunButton()
+        self.wall_both_btn.clicked.connect(lambda: self.pick_wallpaper("both"))
+        body.addWidget(self.wall_both_btn)
+        self.update_wallpaper_buttons()
+
+        fps_audio_row = QHBoxLayout()
+        fps_audio_row.setContentsMargins(0, 0, 0, 0)
+        fps_audio_row.setSpacing(8)
+        fps_caption = self.label("wallpaper_fps", True)
+        fps_caption.setMinimumWidth(88)
+        fps_audio_row.addWidget(fps_caption)
+        self.wallpaper_fps = QComboBox()
+        for fps_val in (0, 15, 24, 30, 45, 60):
+            label = self.t("wallpaper_fps_orig") if fps_val == 0 else f"{fps_val} FPS"
+            self.wallpaper_fps.addItem(label, fps_val)
+        fps_idx = self.wallpaper_fps.findData(self.data["wallpaper_fps"])
+        self.wallpaper_fps.setCurrentIndex(fps_idx if fps_idx >= 0 else 3)
+        self.controls["wallpaper_fps"] = self.wallpaper_fps
+        fps_audio_row.addWidget(self.wallpaper_fps, 1)
+        fps_audio_row.addWidget(self.checkbox("wallpaper_audio"))
+        body.addLayout(fps_audio_row)
+
+        fit_row = QHBoxLayout()
+        fit_row.setContentsMargins(0, 0, 0, 0)
+        fit_row.setSpacing(8)
+        fit_caption = self.label("wallpaper_fit", True)
+        fit_caption.setMinimumWidth(88)
+        fit_row.addWidget(fit_caption)
+        self.wallpaper_fit = QComboBox()
+        for fit_key in ("fill", "fit", "stretch", "tile", "span", "center"):
+            self.wallpaper_fit.addItem(self.t("fit_" + fit_key), fit_key)
+        fit_idx = self.wallpaper_fit.findData(self.data["wallpaper_fit"])
+        self.wallpaper_fit.setCurrentIndex(fit_idx if fit_idx >= 0 else 0)
+        self.controls["wallpaper_fit"] = self.wallpaper_fit
+        fit_row.addWidget(self.wallpaper_fit, 1)
+        body.addLayout(fit_row)
+
+        body.addWidget(self.checkbox("wallpaper_pause_fullscreen"))
+        wp_mon_btn = self.button("wallpaper_monitor_options")
+        wp_mon_btn.clicked.connect(self.open_wallpaper_monitor_settings)
+        body.addWidget(wp_mon_btn)
+        self.wallpaper_status = QLabel()
+        self.wallpaper_status.setObjectName("hint")
+        self.wallpaper_status.setWordWrap(True)
+        body.addWidget(self.wallpaper_status)
+
         body.addSpacing(6)
         body.addWidget(self.heading("theme_heading"))
         body.addWidget(self.checkbox("theme_enabled"))
@@ -2671,6 +4140,30 @@ class ByteAutoTheme(QMainWindow):
                 self.sync_keyboard_schedule(force=True)
         if any(key in updates for key in ("schedule_kind", "light_time", "dark_time")):
             self.tick()
+        if "wallpaper_same" in updates:
+            if self.data["wallpaper_same"]:
+                mode = self.last_mode or ("dark" if windows_dark() else "light")
+                chosen = (self.data["wallpaper_" + mode]
+                          or self.data["wallpaper_light"]
+                          or self.data["wallpaper_dark"])
+                if chosen:
+                    self.data["wallpaper_light"] = chosen
+                    self.data["wallpaper_dark"] = chosen
+                    registry_set(SETTINGS_KEY, {"wallpaper_light": chosen, "wallpaper_dark": chosen})
+            self.update_wallpaper_buttons()
+            self.apply_current_wallpaper()
+        elif any(key in updates for key in ("wallpaper_enabled", "wallpaper_light", "wallpaper_dark")):
+            self.update_wallpaper_buttons()
+            self.apply_current_wallpaper()
+        elif any(key in updates for key in ("wallpaper_fps", "wallpaper_audio", "wallpaper_fit", "wallpaper_pause_fullscreen")):
+            self.live_wallpaper.update_options(
+                self.data["wallpaper_fps"],
+                self.data["wallpaper_audio"],
+                self.data["wallpaper_fit"],
+                self.data["wallpaper_pause_fullscreen"],
+                self.wallpaper_monitors,
+            )
+            self.update_wallpaper_status()
 
     def city_edited(self):
         if self.data["city_confirmed"]:
@@ -2726,6 +4219,16 @@ class ByteAutoTheme(QMainWindow):
         if self.monitor_dialog is not None:
             self.monitor_dialog.close()
             self.monitor_dialog = None  # rebuild localized monitor labels on next opening
+        if self.wallpaper_monitor_dialog is not None:
+            self.wallpaper_monitor_dialog.close()
+            self.wallpaper_monitor_dialog = None
+        for index in range(self.wallpaper_fps.count()):
+            fps_val = self.wallpaper_fps.itemData(index)
+            self.wallpaper_fps.setItemText(
+                index, self.t("wallpaper_fps_orig") if fps_val == 0 else f"{fps_val} FPS")
+        for index in range(self.wallpaper_fit.count()):
+            fit_key = self.wallpaper_fit.itemData(index)
+            self.wallpaper_fit.setItemText(index, self.t("fit_" + fit_key))
         for index in range(self.schedule.count()):
             self.schedule.setItemText(index, self.t(self.schedule.itemData(index)))
         for index in range(self.kbd_schedule.count()):
@@ -2743,7 +4246,8 @@ class ByteAutoTheme(QMainWindow):
         self.update_screen(force=True)
         self.update_kbd_panels()
         self.update_kbd_status()
-        self.tray_show.setText(self.t("tray_show"))
+        self.update_wallpaper_buttons()
+        self.update_wallpaper_status()
         self.tray_dark.setText(self.t("tray_dark"))
         self.tray_light.setText(self.t("tray_light"))
         self.tray_kbd.setText(self.t("tray_kbd_toggle"))
@@ -2896,6 +4400,120 @@ class ByteAutoTheme(QMainWindow):
         self.data["monitor_profiles"] = value
         registry_set(SETTINGS_KEY, {"monitor_profiles": value})
 
+    def open_wallpaper_monitor_settings(self):
+        if self.wallpaper_monitor_dialog is None:
+            self.wallpaper_monitor_dialog = WallpaperMonitorDialog(self)
+        else:
+            self.wallpaper_monitor_dialog.refresh_monitors()
+        self.wallpaper_monitor_dialog.show()
+        self.wallpaper_monitor_dialog.raise_()
+        self.wallpaper_monitor_dialog.activateWindow()
+
+    def store_wallpaper_monitors(self):
+        value = json.dumps(self.wallpaper_monitors, ensure_ascii=False,
+                           separators=(",", ":"))
+        self.data["wallpaper_monitors"] = value
+        registry_set(SETTINGS_KEY, {"wallpaper_monitors": value})
+
+    def on_live_wallpaper_error(self, state):
+        self.wallpaper_last_state = state
+        self.update_wallpaper_status()
+
+    def update_wallpaper_status(self):
+        if not hasattr(self, "wallpaper_status"):
+            return
+        state = self.wallpaper_last_state
+        if not self.data["wallpaper_enabled"] or state in ("off", "static"):
+            self.wallpaper_status.setText("")
+            self.wallpaper_status.setVisible(False)
+            return
+        if state == "live":
+            fps = self.data["wallpaper_fps"]
+            fps_txt = self.t("wallpaper_fps_orig") if fps == 0 else f"{fps} FPS"
+            audio_txt = self.t("wallpaper_audio_on" if self.data["wallpaper_audio"] else "wallpaper_audio_off")
+            self.wallpaper_status.setText(self.t("wallpaper_status_live", fps=fps_txt, audio=audio_txt))
+        elif state == "we":
+            self.wallpaper_status.setText(self.t("wallpaper_status_we"))
+        elif state == "we_missing":
+            self.wallpaper_status.setText(self.t("wallpaper_status_we_missing"))
+        elif state == "converting":
+            self.wallpaper_status.setText(self.t("wallpaper_status_converting"))
+        elif state == "error":
+            self.wallpaper_status.setText(self.t("wallpaper_status_error"))
+        else:
+            self.wallpaper_status.setText("")
+            self.wallpaper_status.setVisible(False)
+            return
+        self.wallpaper_status.setVisible(True)
+
+    def apply_wallpaper_for_mode(self, mode):
+        """Apply static, animated GIF/video, or hybrid Wallpaper Engine wallpaper for mode."""
+        if not self.data["wallpaper_enabled"]:
+            self.live_wallpaper.stop()
+            self.wallpaper_last_state = "off"
+            self.update_wallpaper_status()
+            return False
+        wallpaper = self.data["wallpaper_dark" if mode == "dark" else "wallpaper_light"]
+        if not wallpaper:
+            self.live_wallpaper.stop()
+            self.wallpaper_last_state = "off"
+            self.update_wallpaper_status()
+            return False
+        state = self.live_wallpaper.apply(
+            wallpaper,
+            fps=self.data["wallpaper_fps"],
+            audio=self.data["wallpaper_audio"],
+            fit_mode=self.data["wallpaper_fit"],
+            pause_fullscreen=self.data["wallpaper_pause_fullscreen"],
+            monitor_overrides=self.wallpaper_monitors,
+        )
+        self.wallpaper_last_state = state
+        self.update_wallpaper_status()
+        return state in ("invalid", "error", "we_missing")
+
+    def update_wallpaper_buttons(self):
+        if not hasattr(self, "wall_split_row"):
+            return
+        same = bool(self.data.get("wallpaper_same", False))
+        self.wall_split_row.setVisible(not same)
+        self.wall_both_btn.setVisible(same)
+        has_light = bool(self.data.get("wallpaper_light"))
+        has_dark = bool(self.data.get("wallpaper_dark"))
+        has_both = has_light or has_dark
+        self.wall_light_btn.setText(self.t("wall_pick_light") + (" ✓" if has_light else ""))
+        self.wall_dark_btn.setText(self.t("wall_pick_dark") + (" ✓" if has_dark else ""))
+        self.wall_both_btn.setText(self.t("wall_pick_both") + (" ✓" if has_both else ""))
+
+    def pick_wallpaper(self, target):
+        filter_text = (
+            "Wallpapers (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.mp4 *.mkv *.avi *.webm project.json *.pkg);;"
+            "Animated / Video (*.gif *.mp4 *.mkv *.avi *.webm);;"
+            "Wallpaper Engine (project.json *.pkg);;"
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;"
+            "All files (*)"
+        )
+        path, _ = QFileDialog.getOpenFileName(self, self.t("choose_wallpaper"), "", filter_text)
+        if not path:
+            return
+        if target == "both" or self.data.get("wallpaper_same"):
+            updates = {"wallpaper_light": path, "wallpaper_dark": path}
+        elif target == "light":
+            updates = {"wallpaper_light": path}
+        else:
+            updates = {"wallpaper_dark": path}
+        self.data.update(updates)
+        registry_set(SETTINGS_KEY, updates)
+        self.update_wallpaper_buttons()
+        self.apply_current_wallpaper()
+
+    def apply_current_wallpaper(self):
+        mode = self.last_mode or ("dark" if windows_dark() else "light")
+        problem = self.apply_wallpaper_for_mode(mode)
+        if problem and self.wallpaper_last_state == "we_missing":
+            self.set_status("wallpaper_status_we_missing")
+        elif problem:
+            self.set_status("invalid_file")
+
     def screen_day_bounds(self):
         solar = self.sun_times()
         if solar:
@@ -2968,14 +4586,20 @@ class ByteAutoTheme(QMainWindow):
         self.gamma.mark_display_change()
         if self.monitor_dialog is not None and self.monitor_dialog.isVisible():
             QTimer.singleShot(800, self.monitor_dialog.refresh_monitors)
+        if self.wallpaper_monitor_dialog is not None and self.wallpaper_monitor_dialog.isVisible():
+            QTimer.singleShot(800, self.wallpaper_monitor_dialog.refresh_monitors)
         if self.data["screen_enabled"]:
             QTimer.singleShot(500, lambda: self.update_screen(force=True))
             QTimer.singleShot(2300, lambda: self.update_screen(force=True))
-        if self.data["wallpaper_enabled"] and self.last_mode in ("light", "dark"):
-            wallpaper = self.data["wallpaper_" + self.last_mode]
-            if wallpaper and Path(wallpaper).is_file():
-                QTimer.singleShot(1200,
-                    lambda p=wallpaper: set_wallpaper_all_monitors(p))
+        if self.data["wallpaper_enabled"]:
+            if self.live_wallpaper.active_kind in ("video", "gif"):
+                QTimer.singleShot(900, self.live_wallpaper.rebuild_surfaces)
+            elif self.last_mode in ("light", "dark"):
+                wallpaper = self.data["wallpaper_" + self.last_mode]
+                src = resolve_wallpaper_source(wallpaper)
+                if src and src["kind"] == "static":
+                    QTimer.singleShot(1200,
+                        lambda p=src["path"]: set_wallpaper_all_monitors(p))
 
     def nativeEvent(self, event_type, message):
         if WINDOWS:
@@ -3246,9 +4870,10 @@ class ByteAutoTheme(QMainWindow):
             self.finish_theme(mode)
 
     def reapply_wallpaper_if_current(self, wallpaper, mode):
-        if (self.last_mode == mode and self.data["wallpaper_enabled"]
-                and Path(wallpaper).is_file()):
-            set_wallpaper_all_monitors(wallpaper)
+        if self.last_mode == mode and self.data["wallpaper_enabled"]:
+            src = resolve_wallpaper_source(wallpaper)
+            if src and src["kind"] == "static":
+                set_wallpaper_all_monitors(src["path"])
 
     def finish_theme(self, mode):
         dark = mode == "dark"
@@ -3268,12 +4893,7 @@ class ByteAutoTheme(QMainWindow):
                                      "SelectedThemeIndex": int(dark), "ThemeDataVersion": 2})
             if self.data["color_filter"]:
                 set_color_filter(dark)
-            wallpaper_problem = False
-            if self.data["wallpaper_enabled"]:
-                wallpaper = self.data["wallpaper_dark" if dark else "wallpaper_light"]
-                if wallpaper:
-                    wallpaper_problem = (not Path(wallpaper).is_file() or
-                                         not set_wallpaper_all_monitors(wallpaper))
+            wallpaper_problem = self.apply_wallpaper_for_mode(mode)
             notify_windows()
             # Explorer applies taskbar accent asynchronously; secondary
             # taskbars often miss the first notification.
@@ -3283,9 +4903,10 @@ class ByteAutoTheme(QMainWindow):
             # a theme; delayed passes handle asynchronous per-display resets.
             if self.data["wallpaper_enabled"] and not wallpaper_problem:
                 # .theme files and Explorer can asynchronously replace the
-                # wallpaper on secondary screens after our first COM call.
+                # static wallpaper on secondary screens after our first COM call.
                 wallpaper = self.data["wallpaper_dark" if dark else "wallpaper_light"]
-                if wallpaper and Path(wallpaper).is_file():
+                src = resolve_wallpaper_source(wallpaper)
+                if src and src["kind"] == "static":
                     for delay in (750, 2500, 5500):
                         QTimer.singleShot(delay,
                             lambda p=wallpaper, m=mode: self.reapply_wallpaper_if_current(p, m))
@@ -3299,11 +4920,11 @@ class ByteAutoTheme(QMainWindow):
             self.set_ui_theme()
             self.update_appearance_label()
             if wallpaper_problem:
-                self.set_status("invalid_file")
+                self.set_status("wallpaper_status_we_missing" if self.wallpaper_last_state == "we_missing" else "invalid_file")
             else:
                 self.set_status("applied", mode=self.t("dark_word" if dark else "light_word"))
             if self.data["notify"] and self.tray.isVisible():
-                self.tray.showMessage(APP, self.status.text(), QSystemTrayIcon.Information, 2500)
+                self.tray.showMessage(DISPLAY_NAME, self.status.text(), QSystemTrayIcon.Information, 2500)
         except (OSError, ValueError, AttributeError):
             self.set_status("apply_failed")
         finally:
@@ -3331,8 +4952,14 @@ class ByteAutoTheme(QMainWindow):
 
     def browse_file(self, edit, kind):
         if kind == "image":
-            filter_text = "Images (*.png *.jpg *.jpeg *.bmp);;All files (*)"
-            title = self.t("choose_image")
+            filter_text = (
+                "Wallpapers (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.mp4 *.mkv *.avi *.webm project.json *.pkg);;"
+                "Animated / Video (*.gif *.mp4 *.mkv *.avi *.webm);;"
+                "Wallpaper Engine (project.json *.pkg);;"
+                "Images (*.png *.jpg *.jpeg *.bmp *.webp);;"
+                "All files (*)"
+            )
+            title = self.t("choose_wallpaper")
         else:
             filter_text = "Windows Theme (*.theme)"
             title = self.t("choose_theme")
@@ -3378,9 +5005,11 @@ class ByteAutoTheme(QMainWindow):
                 pass
 
     def build_tray(self):
-        self.tray = QSystemTrayIcon(app_icon(), self)
-        menu = QMenu(self)
-        self.tray_show = menu.addAction(self.t("tray_show"), self.show_window)
+        self.tray = QSystemTrayIcon(tray_icon(), self)
+        menu = TrayMenu(self)
+        menu.aboutToShow.connect(lambda: menu.set_dark(self.ui_is_dark))
+        menu.addAction(DISPLAY_NAME, self.show_window)
+        menu.addSeparator()
         self.tray_dark = menu.addAction(self.t("tray_dark"), lambda: self.apply_theme("dark", manual=True))
         self.tray_light = menu.addAction(self.t("tray_light"), lambda: self.apply_theme("light", manual=True))
         self.tray_kbd = menu.addAction(
@@ -3389,9 +5018,10 @@ class ByteAutoTheme(QMainWindow):
         menu.addSeparator()
         self.tray_exit = menu.addAction(self.t("quit"), self.quit_app)
         self.tray.setContextMenu(menu)
-        self.tray.setToolTip(APP)
+        self.tray.setToolTip(DISPLAY_NAME)
+        # Trigger = single left click; right click still opens the menu.
         self.tray.activated.connect(lambda reason: self.show_window()
-                                    if reason == QSystemTrayIcon.DoubleClick else None)
+                                    if reason == QSystemTrayIcon.Trigger else None)
 
     def update_tray(self):
         self.tray.setVisible(not self.data["hide_tray"] and QSystemTrayIcon.isSystemTrayAvailable())
@@ -3412,6 +5042,9 @@ class ByteAutoTheme(QMainWindow):
         self.quit_requested = True
         if self.monitor_dialog is not None:
             self.monitor_dialog.close()
+        if self.wallpaper_monitor_dialog is not None:
+            self.wallpaper_monitor_dialog.close()
+        self.live_wallpaper.stop()
         self.gamma.restore()
         self.kbd_worker.stop()
         self.kbd_worker.wait(3000)

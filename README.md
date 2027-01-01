@@ -12,7 +12,7 @@ You can also change wallpapers, adjust screen colors, and prevent theme changes 
 - **Customize what changes** — Control Windows and app themes separately, with optional accent colors, touch keyboard settings, and color filters.
 - **Light and dark wallpapers (static & live)** — Pick a different wallpaper for each mode using static images (`PNG`, `JPG`, `BMP`, `WEBP`), animated **GIF**, video (**MP4**, **MKV**, **AVI**, **WEBM**), or **Wallpaper Engine** (`project.json` / `.pkg`) packages.
 - **Live wallpaper controls** — Set an FPS limit (`Original`, `15`, `24`, `30`, `45`, `60 FPS`), toggle audio on or off, choose fit modes (`Fill`, `Fit`, `Stretch`, `Tile`, `Span`, `Center`), configure per-monitor settings, and automatically pause only the monitor running a fullscreen app or game.
-- **Hybrid Wallpaper Engine support** — Video, GIF, and image `project.json` packages play natively without needing Wallpaper Engine; 3D scene (`.pkg`) and web packages are forwarded to Wallpaper Engine when installed.
+- **Wallpaper Engine `.pkg` & `project.json` support** — Video, GIF, image, and `.pkg` packages (including embedded MP4/PNG/JPG/RGBA/DXT `.tex` media) are extracted and applied directly inside ByteAutoTheme without needing Wallpaper Engine installed. Interactive web/shader scenes without extractable media fall back to Wallpaper Engine when installed.
 - **Keyboard light** — Turn the keyboard backlight on or off and automate it (on supported hardware).
 - **Windows theme files** — Use your own `.theme` files for a more personalized setup.
 - **Comfortable screen colors** — Adjust color temperature and dimming for daytime or nighttime, with smooth transitions and a daily preview graph.
@@ -41,7 +41,7 @@ Download **`ByteAutoTheme.exe`** from the [Releases page](https://github.com/Ege
 4. Install the required packages, then run the script:
 
    ```
-   py -m pip install PySide6 psutil astral tzdata imageio-ffmpeg
+   py -m pip install PySide6 psutil astral tzdata imageio-ffmpeg pillow
    py "Byte Auto Theme.py"
    ```
 
@@ -53,7 +53,7 @@ If you prefer a standalone `.exe`, you can build one from the source:
 
 ```
 py -m pip install pyinstaller
-py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ByteAutoTheme" --icon "ByteAutoTheme.ico" --version-file "version_info.txt" --collect-all tzdata --collect-all astral --collect-data imageio_ffmpeg "Byte Auto Theme.py"
+py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ByteAutoTheme" --icon "ByteAutoTheme.ico" --version-file "version_info.txt" --collect-all tzdata --collect-all astral --collect-data imageio_ffmpeg --hidden-import PIL.Image --hidden-import PIL.DdsImagePlugin "Byte Auto Theme.py"
 ```
 
 Your executable will be created at **`dist\ByteAutoTheme.exe`**.
@@ -81,7 +81,7 @@ Your preferences are saved automatically.
 - **Multi-monitor color controls depend on your hardware.** HDR, mirrored displays, some graphics drivers, or Windows Night Light may limit independent color adjustments.
 - **Sunrise and sunset times** are calculated for your selected city. Common Turkish cities are available offline; searching for other cities may require internet access.
 - **Live wallpapers and codecs:** Most videos play directly via Qt's built-in FFmpeg backend. Formats needing extra codecs (such as VP8/VP9 `.webm`) are automatically converted once in the background and cached in `%LOCALAPPDATA%\ByteAutoTheme\cache` for instant playback on subsequent runs.
-- **Wallpaper Engine 3D scenes:** Proprietary `.pkg` scenes and web wallpapers require Wallpaper Engine to be installed on your PC. Video and GIF Wallpaper Engine packages work standalone.
+- **Wallpaper Engine `.pkg` packages:** ByteAutoTheme extracts playable video, GIF, or `.tex` background media directly from `.pkg` files (cached in `%LOCALAPPDATA%\ByteAutoTheme\cache`) with no Wallpaper Engine installation required. Purely interactive web/shader scenes fall back to Wallpaper Engine if installed.
 - **Settings are stored locally** in your Windows user settings. No account or cloud service is required for normal use.
 
 ## 🤝 Feedback and Contributions
