@@ -10,13 +10,15 @@ You can also change wallpapers, adjust screen colors, and prevent theme changes 
 
 - **Automatic theme switching** — Choose specific times or use local sunrise and sunset. Manual switching is always available.
 - **Customize what changes** — Control Windows and app themes separately, with optional accent colors, touch keyboard settings, and color filters.
-- **Light and dark wallpapers** — Pick a different wallpaper for each mode and apply it across connected monitors.
+- **Light and dark wallpapers (static & live)** — Pick a different wallpaper for each mode using static images (`PNG`, `JPG`, `BMP`, `WEBP`), animated **GIF**, video (**MP4**, **MKV**, **AVI**, **WEBM**), or **Wallpaper Engine** (`project.json` / `.pkg`) packages.
+- **Live wallpaper controls** — Set an FPS limit (`Original`, `15`, `24`, `30`, `45`, `60 FPS`), toggle audio on or off, choose fit modes (`Fill`, `Fit`, `Stretch`, `Tile`, `Span`, `Center`), configure per-monitor settings, and automatically pause only the monitor running a fullscreen app or game.
+- **Hybrid Wallpaper Engine support** — Video, GIF, and image `project.json` packages play natively without needing Wallpaper Engine; 3D scene (`.pkg`) and web packages are forwarded to Wallpaper Engine when installed.
 - **Keyboard light** — Turn the keyboard backlight on or off and automate it (on supported hardware).
 - **Windows theme files** — Use your own `.theme` files for a more personalized setup.
 - **Comfortable screen colors** — Adjust color temperature and dimming for daytime or nighttime, with smooth transitions and a daily preview graph.
 - **Per-monitor adjustments** — Detect connected displays and set individual color temperature adjustments, dimming, and RGB tint levels for each supported monitor.
 - **Smart pause options** — Delay automatic switches while certain apps are running, GPU usage is high, or you're actively using your PC.
-- **Runs in the background** — Access quick actions from the system tray, launch with Windows, and enable optional notifications.
+- **Runs in the background** — Single-click the system tray icon to open the window, use the themed right-click menu for quick actions, launch with Windows, and enable optional notifications.
 - **English and Turkish interface** — Choose your preferred language and app appearance.
 
 ## 💻 Requirements
@@ -39,11 +41,11 @@ Download **`ByteAutoTheme.exe`** from the [Releases page](https://github.com/Ege
 4. Install the required packages, then run the script:
 
    ```
-   py -m pip install PySide6 psutil astral tzdata
+   py -m pip install PySide6 psutil astral tzdata imageio-ffmpeg
    py "Byte Auto Theme.py"
    ```
 
-The project includes the Python application and its icon. No separate configuration file is needed.
+The project includes the Python application, its icon, and Windows version metadata (`version_info.txt`). No separate configuration file is needed.
 
 ### Build a Windows executable
 
@@ -51,7 +53,7 @@ If you prefer a standalone `.exe`, you can build one from the source:
 
 ```
 py -m pip install pyinstaller
-py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ByteAutoTheme" --icon "ByteAutoTheme.ico" --collect-all tzdata --collect-all astral "Byte Auto Theme.py"
+py -m PyInstaller --noconfirm --clean --onefile --windowed --name "ByteAutoTheme" --icon "ByteAutoTheme.ico" --version-file "version_info.txt" --collect-all tzdata --collect-all astral --collect-data imageio_ffmpeg "Byte Auto Theme.py"
 ```
 
 Your executable will be created at **`dist\ByteAutoTheme.exe`**.
@@ -65,7 +67,7 @@ Once ByteAutoTheme is open, you'll find six main sections:
 | **Quick Settings** | Switch between light and dark mode instantly. |
 | **Automation** | Choose manual, scheduled, or sunrise/sunset switching. |
 | **Conditions** | Pause automatic changes while gaming, using selected apps, or actively working. |
-| **Personalization** | Choose wallpapers, Windows themes, and system appearance options. |
+| **Personalization** | Choose static/live wallpapers (FPS, audio, fit modes, per-monitor rules), Windows themes, keyboard light, and system appearance options. |
 | **Screen** | Set screen warmth, dimming, and individual monitor color adjustments. |
 | **General** | Manage startup, notifications, language, and system tray behavior. |
 
@@ -78,6 +80,8 @@ Your preferences are saved automatically.
 - **Closing the window doesn't exit the app.** ByteAutoTheme continues running in the background. Use **Exit Completely** from the app or system tray when you want to stop it.
 - **Multi-monitor color controls depend on your hardware.** HDR, mirrored displays, some graphics drivers, or Windows Night Light may limit independent color adjustments.
 - **Sunrise and sunset times** are calculated for your selected city. Common Turkish cities are available offline; searching for other cities may require internet access.
+- **Live wallpapers and codecs:** Most videos play directly via Qt's built-in FFmpeg backend. Formats needing extra codecs (such as VP8/VP9 `.webm`) are automatically converted once in the background and cached in `%LOCALAPPDATA%\ByteAutoTheme\cache` for instant playback on subsequent runs.
+- **Wallpaper Engine 3D scenes:** Proprietary `.pkg` scenes and web wallpapers require Wallpaper Engine to be installed on your PC. Video and GIF Wallpaper Engine packages work standalone.
 - **Settings are stored locally** in your Windows user settings. No account or cloud service is required for normal use.
 
 ## 🤝 Feedback and Contributions
