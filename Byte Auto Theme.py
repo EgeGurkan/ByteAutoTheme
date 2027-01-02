@@ -2390,46 +2390,50 @@ class KeyboardWorker(QThread):
                 self.state_ready.emit(result)
 
 
+def _draw_moon_mark(size, margin):
+    """Draw the Byte Auto Theme circular moon mark on a transparent square pixmap."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    scale = (64.0 - 2.0 * margin) / 50.0
+    painter.scale(size / 64.0, size / 64.0)
+    painter.translate(margin - 7.0 * scale, margin - 7.0 * scale)
+    painter.scale(scale, scale)
+    painter.setPen(Qt.NoPen)
+    # All shapes stay inside the 64×64 virtual canvas, including their edges.
+    painter.setBrush(QColor("#17202c"))
+    painter.drawEllipse(QRectF(7, 7, 50, 50))
+    painter.setBrush(QColor("#edaa54"))
+    painter.drawEllipse(QRectF(9, 9, 46, 46))
+    painter.setBrush(QColor("#17202c"))
+    painter.drawEllipse(QRectF(21, 9, 34, 36))
+    painter.setBrush(QColor("#f6d599"))
+    painter.drawEllipse(QRectF(14, 17, 4, 4))
+    painter.end()
+    return pixmap
+
+
 def app_icon():
     """Draw a complete, inset moon mark at every Windows icon size."""
     icon = QIcon()
     for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
-        pixmap = QPixmap(size, size)
-        pixmap.fill(Qt.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.scale(size / 64, size / 64)
-        painter.setPen(Qt.NoPen)
-        # All shapes stay inside the 64×64 virtual canvas, including their edges.
-        painter.setBrush(QColor("#17202c"))
-        painter.drawEllipse(7, 7, 50, 50)
-        painter.setBrush(QColor("#edaa54"))
-        painter.drawEllipse(9, 9, 46, 46)
-        painter.setBrush(QColor("#17202c"))
-        painter.drawEllipse(21, 9, 34, 36)
-        painter.setBrush(QColor("#f6d599"))
-        painter.drawEllipse(14, 17, 4, 4)
-        painter.end()
-        icon.addPixmap(pixmap)
+        icon.addPixmap(_draw_moon_mark(size, 7.0))
     return icon
 
 
 def tray_icon():
-    """Draw only the crescent: some taskbars (Smooth) invert icons with dark areas."""
-    outer, inner = QPainterPath(), QPainterPath()
-    outer.addEllipse(4, 4, 56, 56)
-    inner.addEllipse(19, 1, 44, 44)
-    crescent = outer.subtracted(inner)
+    """Draw the same moon mark filling the tray tile so taskbars (Smooth) never invert it.
+
+    Smooth's `for_dark` keeps dark-backed colored icons intact when opaque pixels cover >70%
+    of the square (`tile`) and >5% are bright/colored (`seen`). Using a 0.5/64 margin fills
+    ~74-76% of the square at every tray size (16-64 px) with ~40% amber crescent, so neither
+    `for_dark` nor `for_light` alters its colors.
+    """
     icon = QIcon()
+    icon.setIsMask(False)
     for size in (16, 20, 24, 32, 40, 48, 64):
-        pixmap = QPixmap(size, size)
-        pixmap.fill(Qt.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.scale(size / 64, size / 64)
-        painter.fillPath(crescent, QColor("#edaa54"))
-        painter.end()
-        icon.addPixmap(pixmap)
+        icon.addPixmap(_draw_moon_mark(size, 0.5))
     return icon
 
 
